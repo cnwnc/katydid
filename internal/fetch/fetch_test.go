@@ -615,9 +615,10 @@ func TestFlacPoolSplitsAcrossPeers(t *testing.T) {
 
 func TestCompleteHostJoinsPool(t *testing.T) {
 	// one flac host with the whole album plus two partilists: the pool
-	// splits across all three — speed comes from lanes, flac is flac.
-	// The complete host is capped at its slice so it cannot swallow
-	// every track and defeat the parallelism.
+	// splits across the biggest flac contributors — speed comes from
+	// lanes, flac is flac. The complete host is not capped to a slice:
+	// it joins as a lane and carries what the projected-time
+	// assignment wins, which can outweigh its share.
 	slskdFake := newFakeSlskd()
 	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground")
 	orchestrator, _ := harness(t, slskdFake, katydFake)
@@ -649,8 +650,10 @@ func TestCompleteHostJoinsPool(t *testing.T) {
 	}
 	// lanes = min(4 tracks/2 min share, maxLanes, peers) = 2, taken from
 	// the biggest flac contributors: full and halfa. Each track goes to
-	// the least-loaded feasible lane; halfa only holds two of the four
-	// tracks, so it ends up with one and full with three.
+	// the feasible lane whose projected completion time dips lowest;
+	// no speeds are reported so both lanes equalize bytes, halfa only
+	// holds two of the four tracks, so it ends up with one and full
+	// with three.
 	if w.Owners[`a\02 - orbit.flac`] != "halfa" {
 		t.Fatalf("halfa should carry orbit: %v", w.Owners)
 	}
@@ -2811,5 +2814,318 @@ func TestFreshPickRecognizesDVDDiscDirectories(t *testing.T) {
 	}
 	if len(slskdFake.enqueued["remasterDVD"]) != 0 {
 		t.Fatalf("remastered DVD-layout files must not enter the selection: %v", slskdFake.enqueued["remasterDVD"])
+	}
+}
+
+func TestPoolBalancesBySpeed(t *testing.T) {
+	// two complete flac peers, equal-sized tracks, 2:1 upload speeds:
+	// the faster peer must take about twice the work, not a count-equal
+	// share. Both full hosts pooled, six tracks.
+	slskdFake := newFakeSlskd()
+	titles := []string{"vault", "orbit", "storm", "ground", "ember", "sacred"}
+	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground", "ember", "sacred")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	w := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[w.SearchID]
+	search.IsComplete = true
+	files := func(prefix string) []slskd.File {
+		list := []slskd.File{}
+		for i, title := range titles {
+			list = append(list, slskd.File{Filename: fmt.Sprintf(`%s\%02d - %s.flac`, prefix, i+1, title), Size: 100})
+		}
+		return list
+	}
+	search.Responses = []slskd.Response{
+		{Username: "slow", UploadSpeed: 1000000, Files: files("slow")},
+		{Username: "fast", UploadSpeed: 2000000, Files: files("fast")},
+	}
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q", w.State, w.Error)
+	}
+	if len(w.Enqueued) != 6 {
+		t.Fatalf("plan should cover all six tracks: %d", len(w.Enqueued))
+	}
+	if got := len(slskdFake.enqueued["fast"]); got != 4 {
+		t.Fatalf("faster peer should carry four of six tracks: %d", got)
+	}
+	if got := len(slskdFake.enqueued["slow"]); got != 2 {
+		t.Fatalf("slower peer should carry two of six tracks: %d", got)
+	}
+}
+
+func TestPoolBalancesByBytesNotTrackCount(t *testing.T) {
+	// equal speeds, deliberately unequal file sizes of equal total bytes:
+	// correct allocation equalizes projected time, not file counts — one
+	// peer carries a single large file, the other three small files
+	slskdFake := newFakeSlskd()
+	titles := []string{"vault", "orbit", "storm", "ground"}
+	sizes := []int64{300, 100, 100, 100}
+	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	w := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[w.SearchID]
+	search.IsComplete = true
+	files := func(prefix string) []slskd.File {
+		list := []slskd.File{}
+		for i, title := range titles {
+			list = append(list, slskd.File{Filename: fmt.Sprintf(`%s\%02d - %s.flac`, prefix, i+1, title), Size: sizes[i]})
+		}
+		return list
+	}
+	search.Responses = []slskd.Response{
+		{Username: "apeer", UploadSpeed: 1000000, Files: files("apeer")},
+		{Username: "bpeer", UploadSpeed: 1000000, Files: files("bpeer")},
+	}
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q", w.State, w.Error)
+	}
+	if got := len(slskdFake.enqueued["apeer"]); got != 1 {
+		t.Fatalf("apeer should carry the single large file: %d", got)
+	}
+	if got := len(slskdFake.enqueued["bpeer"]); got != 3 {
+		t.Fatalf("bpeer should carry the three small files: %d", got)
+	}
+	fileBytes := map[string]int64{}
+	fileCount := map[string]int{}
+	for _, file := range w.Enqueued {
+		fileBytes[w.Owners[file.Filename]] += file.Size
+		fileCount[w.Owners[file.Filename]]++
+	}
+	if fileBytes["apeer"] != 300 || fileBytes["bpeer"] != 300 {
+		t.Fatalf("projected time should equalize bytes per lane: %v", fileBytes)
+	}
+	if fileCount["apeer"] != 1 || fileCount["bpeer"] != 3 {
+		t.Fatalf("lane shapes wrong: %v", fileCount)
+	}
+}
+
+func TestPoolUnknownSpeedUsesMedianFallback(t *testing.T) {
+	// one known positive speed and one unknown peer, equal-size tracks:
+	// the unknown peer's effective speed falls back to the median of
+	// reported speeds (the known speed), so it is treated as typical —
+	// not neutral or slow — and both peers carry half of the album
+	slskdFake := newFakeSlskd()
+	titles := []string{"vault", "orbit", "storm", "ground", "ember", "sacred"}
+	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground", "ember", "sacred")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	w := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[w.SearchID]
+	search.IsComplete = true
+	files := func(prefix string) []slskd.File {
+		list := []slskd.File{}
+		for i, title := range titles {
+			list = append(list, slskd.File{Filename: fmt.Sprintf(`%s\%02d - %s.flac`, prefix, i+1, title), Size: 100})
+		}
+		return list
+	}
+	search.Responses = []slskd.Response{
+		{Username: "known", UploadSpeed: 2000000, Files: files("known")},
+		{Username: "zed", UploadSpeed: 0, Files: files("zed")},
+	}
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q", w.State, w.Error)
+	}
+	if len(w.Enqueued) != 6 {
+		t.Fatalf("plan should cover all six tracks: %d", len(w.Enqueued))
+	}
+	if got := len(slskdFake.enqueued["zed"]); got != 3 {
+		t.Fatalf("unknown peer should carry exactly 3 of 6 tracks (median = known speed): %d", got)
+	}
+	if got := len(slskdFake.enqueued["known"]); got != 3 {
+		t.Fatalf("known peer should carry exactly 3 of 6 tracks: %d", got)
+	}
+}
+
+func TestFailoverPrefersLowerProjectedTime(t *testing.T) {
+	// equal speeds, equal files: lanes = 4 tracks / 2 min share = 2,
+	// taken from the two biggest flac contributors (fast and mid), each
+	// carrying two tracks; zed owns none. After one fast track burns
+	// out, zed stays idle while mid still carries two live tracks, so
+	// the idle lane wins under projected time. The old track-count
+	// lane-reuse policy would hand the slot to still-loaded mid, which
+	// this test must rule out.
+	slskdFake := newFakeSlskd()
+	titles := []string{"vault", "orbit", "storm", "ground"}
+	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	w := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[w.SearchID]
+	search.IsComplete = true
+	files := func(prefix string) []slskd.File {
+		list := []slskd.File{}
+		for i, title := range titles {
+			list = append(list, slskd.File{Filename: fmt.Sprintf(`%s\%02d - %s.flac`, prefix, i+1, title), Size: 100})
+		}
+		return list
+	}
+	search.Responses = []slskd.Response{
+		{Username: "fast", UploadSpeed: 1000000, Files: files("fast")},
+		{Username: "mid", UploadSpeed: 1000000, Files: files("mid")},
+		{Username: "zed", UploadSpeed: 1000000, Files: files("zed")},
+	}
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q", w.State, w.Error)
+	}
+	// both lanes carry two tracks, zed owns nothing — the setup that
+	// makes the projected-time choice and the track-count policy split
+	fastPeer, midPeer, zedPeer := 0, 0, 0
+	for _, f := range w.Enqueued {
+		switch w.Owners[f.Filename] {
+		case "fast":
+			fastPeer++
+		case "mid":
+			midPeer++
+		case "zed":
+			zedPeer++
+		}
+	}
+	if fastPeer != 2 || midPeer != 2 || zedPeer != 0 {
+		t.Fatalf("setup: fast/mid/zed own %d/%d/%d tracks, want 2/2/0", fastPeer, midPeer, zedPeer)
+	}
+	// fast refuses one of its tracks four times; it burns out and the
+	// slot must re-source
+	dead := ""
+	for _, f := range w.Enqueued {
+		if w.Owners[f.Filename] == "fast" {
+			dead = f.Filename
+			break
+		}
+	}
+	if dead == "" {
+		t.Fatal("setup: fast lane owns no file")
+	}
+	basename := dead[strings.LastIndexAny(dead, `\/`)+1:]
+	expected := `zed\` + basename
+	for i := 0; i < 4; i++ {
+		slskdFake.downloads = []slskd.UserResponse{{Username: "fast", Directories: []slskd.DirectoryResponse{{Files: []slskd.Transfer{
+			{ID: "t1", Filename: dead, Size: 100, State: "Completed, Errored", Exception: strPtr("hard time limit")},
+		}}}}}
+		orchestrator.Tick(context.Background())
+		w = find(t, orchestrator, want.ID)
+	}
+	if w.State != fetch.StateSearching {
+		t.Fatalf("burnout should search: state %q", w.State)
+	}
+	// the failover round must re-source the dead slot to the idle lane
+	// with the lowest projected time (zed), not to the still-loaded
+	// mid lane which the old most-live-tracks preference would pick
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.State != fetch.StateDownloading {
+		t.Fatalf("failover should download: state %q err %q", w.State, w.Error)
+	}
+	if w.Owners[expected] != "zed" {
+		t.Fatalf("dead slot should move to the idle peer zed, not still-loaded mid: owners %v", w.Owners)
+	}
+	if len(w.Enqueued) != 4 {
+		t.Fatalf("enqueued %d, want all four tracks still planned", len(w.Enqueued))
+	}
+}
+
+func TestFailoverExcludesBoundFilesFromLiveLoad(t *testing.T) {
+	// completed local bytes are not pending download work: a file
+	// already bound in w.Paths must not inflate its lane's live load
+	// when failover picks the replacement. fast owns the dying track
+	// and contributes nothing live. mid owns three files: ground and
+	// orbit are pending, sacred is bound on disk. zed owns two live
+	// files. Counting sacred as live would make mid project
+	// (300 + 400)/1e6 vs zed's (200 + 400)/1e6 and flip the pick to
+	// zed; with the binding excluded, mid projects (200 + 400)/1e6,
+	// tying zed and winning the smaller-name tie-break.
+	slskdFake := newFakeSlskd()
+	titles := []string{"vault", "orbit", "storm", "ground", "ember", "sacred"}
+	sizes := []int64{400, 100, 100, 100, 100, 100}
+	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground", "ember", "sacred")
+	orchestrator, root := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	w := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[w.SearchID]
+	search.IsComplete = true
+	files := func(prefix string) []slskd.File {
+		list := []slskd.File{}
+		for i, title := range titles {
+			list = append(list, slskd.File{Filename: fmt.Sprintf(`%s\%02d - %s.flac`, prefix, i+1, title), Size: sizes[i]})
+		}
+		return list
+	}
+	search.Responses = []slskd.Response{
+		{Username: "fast", UploadSpeed: 1000000, Files: files("fast")},
+		{Username: "mid", UploadSpeed: 1000000, Files: files("mid")},
+		{Username: "zed", UploadSpeed: 1000000, Files: files("zed")},
+	}
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q", w.State, w.Error)
+	}
+	// pin the setup: fast carries vault, mid carries orbit, ground and
+	// sacred, zed carries storm and ember
+	if w.Owners[`fast\01 - vault.flac`] != "fast" {
+		t.Fatalf("fast lane should carry vault: %v", w.Owners)
+	}
+	if w.Owners[`mid\02 - orbit.flac`] != "mid" || w.Owners[`mid\04 - ground.flac`] != "mid" || w.Owners[`mid\06 - sacred.flac`] != "mid" {
+		t.Fatalf("mid lane should carry orbit, ground and sacred: %v", w.Owners)
+	}
+	if w.Owners[`zed\03 - storm.flac`] != "zed" || w.Owners[`zed\05 - ember.flac`] != "zed" {
+		t.Fatalf("zed lane should carry storm and ember: %v", w.Owners)
+	}
+	// sacred lands on disk: it binds as completed work and must leave
+	// the live-load sum
+	downloads := filepath.Join(root, "downloads")
+	if err := os.MkdirAll(downloads, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(downloads, "06 - sacred.flac"), make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("write sacred: %v", err)
+	}
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.Paths[`mid\06 - sacred.flac`] == "" {
+		t.Fatalf("sacred should bind once it lands on disk: %v", w.Paths)
+	}
+	// vault fails four times and burns out
+	dead := `fast\01 - vault.flac`
+	for i := 0; i < 4; i++ {
+		slskdFake.downloads = []slskd.UserResponse{{Username: "fast", Directories: []slskd.DirectoryResponse{{Files: []slskd.Transfer{
+			{ID: "t1", Filename: dead, Size: 400, State: "Completed, Errored", Exception: strPtr("hard time limit")},
+		}}}}}
+		orchestrator.Tick(context.Background())
+		w = find(t, orchestrator, want.ID)
+	}
+	if w.State != fetch.StateSearching {
+		t.Fatalf("burnout should search: state %q err %q", w.State, w.Error)
+	}
+	// the failover round must hand the dead slot to mid: with the
+	// bound sacred excluded, mid projects (200 + 400)/1e6, tying
+	// zed's (200 + 400)/1e6 and winning the smaller-name tie-break.
+	// Counting sacred as live would make mid project (300 + 400)/1e6
+	// and flip the pick to zed.
+	orchestrator.Tick(context.Background())
+	w = find(t, orchestrator, want.ID)
+	if w.State != fetch.StateDownloading {
+		t.Fatalf("failover should download: state %q err %q", w.State, w.Error)
+	}
+	if w.Owners[`mid\01 - vault.flac`] != "mid" {
+		t.Fatalf("dead slot should move to mid (bound file excluded from live load): owners %v", w.Owners)
+	}
+	if _, got := w.Owners[`zed\01 - vault.flac`]; got {
+		t.Fatalf("zed must not take the dead slot: owners %v", w.Owners)
 	}
 }

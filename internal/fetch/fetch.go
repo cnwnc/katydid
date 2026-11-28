@@ -842,12 +842,43 @@ func (o *Orchestrator) pollSearch(ctx context.Context, want Want) {
 
 // failoverPlan re-sources the want's dead slots from the finished
 // search: for each enqueued file marked dead in Excluded, find another
-// peer offering the same track index, preferring peers already in the
-// pool and refusing lossy substitutes for a flac slot.
+// peer offering the same track index, preferring the peer with the
+// lowest projected completion time and refusing lossy substitutes for
+// a flac slot.
 func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssignments, error) {
 	type candidate struct {
 		peer string
 		file slskd.File
+	}
+	// every peer's reported upload speed, with a common fallback (the
+	// median of reported speeds) for peers that never report one; peers
+	// with no positive reports at all split evenly on a neutral speed
+	reported := map[string]int64{}
+	reports := []int64{}
+	for _, response := range search.Responses {
+		reported[response.Username] = response.UploadSpeed
+		if response.UploadSpeed > 0 {
+			reports = append(reports, response.UploadSpeed)
+		}
+	}
+	fallback := medianSpeed(reports)
+	// live load per peer, weighted by file bytes: a peer carrying more
+	// pending-download bytes projects slower for the same candidate.
+	// Files already bound to local paths are done work, not pending
+	// download: they do not count.
+	liveLoad := map[string]int64{}
+	for _, live := range w.Enqueued {
+		if _, bound := w.Paths[live.Filename]; bound {
+			continue
+		}
+		if owner, ok := w.Owners[live.Filename]; ok && !liveFileDead(w, live.Filename) {
+			liveLoad[owner] += fileWeight(live)
+		}
+	}
+	// projected completion time of adding one candidate to a lane: bytes
+	// over effective speed
+	project := func(peer string, file slskd.File) float64 {
+		return float64(liveLoad[peer]+fileWeight(file)) / float64(effectiveSpeed(reported[peer], fallback))
 	}
 	desired := desiredEdition(w)
 	perIndex := map[int][]candidate{}
@@ -921,18 +952,16 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 		if len(options) == 0 {
 			continue
 		}
-		// prefer the peer already carrying the most live slots of this
-		// want: lane reuse beats opening new ones
-		load := map[string]int{}
-		for _, live := range w.Enqueued {
-			if owner, ok := w.Owners[live.Filename]; ok && !liveFileDead(w, live.Filename) {
-				load[owner]++
-			}
-		}
+		// prefer the peer whose projected completion time dips lowest:
+		// least live load over effective speed for this candidate;
+		// ties keep the smaller peer name
 		chosen := options[0]
+		bestProjected := project(chosen.peer, chosen.file)
 		for _, c := range options[1:] {
-			if load[c.peer] > load[chosen.peer] || (load[c.peer] == load[chosen.peer] && c.peer < chosen.peer) {
+			projected := project(c.peer, c.file)
+			if projected < bestProjected || (projected == bestProjected && c.peer < chosen.peer) {
 				chosen = c
+				bestProjected = projected
 			}
 		}
 		if _, dup := plan.owners[chosen.file.Filename]; dup {
@@ -2021,11 +2050,12 @@ const (
 
 // offer is one peer's response, scored for source picking.
 type offer struct {
-	peer     string
-	score    float64
-	coverage float64
-	files    []slskd.File
-	flac     []slskd.File
+	peer        string
+	score       float64
+	coverage    float64
+	files       []slskd.File
+	flac        []slskd.File
+	uploadSpeed int64
 }
 
 // pickSource chooses the peer whose files best cover the release track
@@ -2058,7 +2088,7 @@ func pickSource(search *slskd.Search, titles []string, trackCount int, excluded 
 		if len(files) == 0 {
 			continue
 		}
-		choice := offer{peer: response.Username, files: files}
+		choice := offer{peer: response.Username, files: files, uploadSpeed: response.UploadSpeed}
 		if len(titles) > 0 {
 			choice.coverage, choice.files = coverageOf(files, titles)
 			choice.score = choice.coverage
@@ -2103,8 +2133,10 @@ func pickSource(search *slskd.Search, titles []string, trackCount int, excluded 
 		// pooling is the point when flac peers are plentiful: peer
 		// upload caps the download, not our link, so splitting the
 		// album across lanes moves more bytes per second than any
-		// single host could. A complete host joins the pool like
-		// everyone else and simply ends up carrying a full lane.
+		// single host could. Lanes are capped, not the complete host:
+		// a full host joins like everyone else and carries whatever
+		// the projected-time assignment wins, which is more than a
+		// lane's share.
 		if plan, err := assembleFlacPool(offers, titles); err == nil {
 			return plan, nil
 		}
@@ -2126,11 +2158,52 @@ func pickSource(search *slskd.Search, titles []string, trackCount int, excluded 
 	return pickAssignments{plan: best.files, owners: owners, slots: slots}, nil
 }
 
+// fileWeight gives one file an assignment weight: its size when positive,
+// otherwise a safe nonzero weight so a sizeless file still counts a little.
+func fileWeight(file slskd.File) int64 {
+	if file.Size > 0 {
+		return file.Size
+	}
+	return 1
+}
+
+// medianSpeed returns the middle value of a nonempty list of positive
+// speeds, or 0 when none were reported.
+func medianSpeed(speeds []int64) int64 {
+	if len(speeds) == 0 {
+		return 0
+	}
+	sorted := make([]int64, len(speeds))
+	copy(sorted, speeds)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
+	}
+	return (sorted[mid-1] + sorted[mid]) / 2
+}
+
+// effectiveSpeed resolves a peer's upload speed: the reported value when
+// positive, otherwise the common fallback, otherwise a neutral 1 so
+// unknown peers split evenly.
+func effectiveSpeed(reported, fallback int64) int64 {
+	if reported > 0 {
+		return reported
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 1
+}
+
 // assembleFlacPool splits the album across all-flac sources when no
 // single host covers it and their union does: offers are taken
 // biggest-flac-first so lanes fill with large contributors, capped at
 // maxPoolLanes. Any gap, or a pool whose lanes would average fewer
 // than minPoolShare tracks, falls back to single-host picking.
+// Work is assigned by projected completion time — bytes over effective
+// upload speed — not by track count, so a peer reporting twice another's
+// speed carries about twice the bytes.
 func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) {
 	if len(offers) < 2 {
 		return pickAssignments{}, errors.New("pool needs multiple peers")
@@ -2146,9 +2219,10 @@ func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) 
 	slots := map[string]int{}
 	// lane count up front: capped by maxPoolLanes and by the min share
 	// (a lane poolable at ~minPoolShare tracks each). Lanes are the
-	// biggest flac contributors; each track goes to the least-loaded
-	// feasible lane, so a complete host carries one lane's worth like
-	// everyone else.
+	// biggest flac contributors; each track goes to the feasible lane
+	// whose projected completion time dips lowest once the file lands
+	// there. A complete host joins like every other lane and carries
+	// what that assignment wins, which can exceed its share.
 	lanes := len(titles) / minPoolShare
 	if lanes > maxPoolLanes {
 		lanes = maxPoolLanes
@@ -2160,22 +2234,39 @@ func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) 
 		return pickAssignments{}, errors.New("pool too small for a split")
 	}
 	byFlac = byFlac[:lanes]
-	claims := map[string]int{}
+	// effective upload speed per lane: the reported value when positive,
+	// otherwise the median of the lanes' positive reports (a common
+	// fallback), otherwise a neutral 1 so unknown peers split evenly
+	speeds := make([]int64, len(byFlac))
+	reports := []int64{}
+	for _, lane := range byFlac {
+		if lane.uploadSpeed > 0 {
+			reports = append(reports, lane.uploadSpeed)
+		}
+	}
+	fallback := medianSpeed(reports)
+	for i, lane := range byFlac {
+		speeds[i] = effectiveSpeed(lane.uploadSpeed, fallback)
+	}
+	assigned := make([]int64, len(byFlac))
 	for idx := range titles {
 		pick := -1
-		for i, offer := range byFlac {
-			feasible := false
-			for _, file := range offer.flac {
+		bestProjected := 0.0
+		for i, lane := range byFlac {
+			var candidate *slskd.File
+			for j, file := range lane.flac {
 				if fileIndex(file, titles) == idx {
-					feasible = true
+					candidate = &lane.flac[j]
 					break
 				}
 			}
-			if !feasible {
+			if candidate == nil {
 				continue
 			}
-			if pick < 0 || claims[offer.peer] < claims[byFlac[pick].peer] {
+			projected := float64(assigned[i]+fileWeight(*candidate)) / float64(speeds[i])
+			if pick < 0 || projected < bestProjected {
 				pick = i
+				bestProjected = projected
 			}
 		}
 		if pick < 0 {
@@ -2187,7 +2278,7 @@ func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) 
 				plan = append(plan, file)
 				owners[file.Filename] = byFlac[pick].peer
 				slots[file.Filename] = idx
-				claims[byFlac[pick].peer]++
+				assigned[pick] += fileWeight(file)
 				break
 			}
 		}
