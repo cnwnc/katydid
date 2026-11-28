@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"doppel.moe/katydid/internal/api"
 	"doppel.moe/katydid/internal/importer"
@@ -663,11 +664,11 @@ func (o *Orchestrator) pollSearch(ctx context.Context, want Want) {
 		var pick pickAssignments
 		if len(w.Enqueued) == 0 {
 			black := o.blacklisted()
-			fresh, err := pickSource(search, w.TrackTitles, w.TrackCount, append(append([]string{}, w.ExcludedPeers...), black...))
+			fresh, err := pickSource(search, w.TrackTitles, w.TrackCount, append(append([]string{}, w.ExcludedPeers...), black...), desiredEdition(w))
 			if err != nil && len(black) > 0 {
 				// starvation: a blacklisted peer beats a want that
 				// can never be fulfilled; retry unfiltered
-				fresh, err = pickSource(search, w.TrackTitles, w.TrackCount, nil)
+				fresh, err = pickSource(search, w.TrackTitles, w.TrackCount, nil, desiredEdition(w))
 				if err == nil {
 					w.Notes = append(w.Notes, "blacklist yielded: only blacklisted peer(s) had files")
 				}
@@ -848,6 +849,7 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 		peer string
 		file slskd.File
 	}
+	desired := desiredEdition(w)
 	perIndex := map[int][]candidate{}
 	// a candidate whose exact file already serves this want cannot be
 	// a replacement: planning it leaves the live slot double-booked
@@ -871,6 +873,9 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 		}
 		for _, file := range response.Files {
 			if file.IsLocked || !audioExtensions[strings.ToLower(filepath.Ext(remoteName(file.Filename)))] {
+				continue
+			}
+			if fileEdition(file) != desired {
 				continue
 			}
 			idx := fileIndex(file, w.TrackTitles)
@@ -1868,27 +1873,106 @@ func (o *Orchestrator) DownloadsBytes() int64 {
 	return total
 }
 
+// albumDirOf handles the album directory of one remote file: the nearest
+// directory component, or the parent when that component is a disc
+// subdirectory ("CD 1", "Disc 2", ...). A bare filename has no album
+// evidence, so it reads as empty.
+func albumDirOf(path string) string {
+	parts := pathSeparator.Split(path, -1)
+	if len(parts) < 2 {
+		return ""
+	}
+	dirs := parts[:len(parts)-1]
+	last := dirs[len(dirs)-1]
+	if isDiscMarker(last) {
+		if len(dirs) == 1 {
+			return ""
+		}
+		return dirs[len(dirs)-2]
+	}
+	return last
+}
+
+var pathSeparator = regexp.MustCompile(`[\\/]`)
+
+// isDiscMarker reports whether a directory component names a disc
+// subdirectory of a multi-disc release.
+func isDiscMarker(component string) bool {
+	return discMarkerRe.MatchString(strings.TrimSpace(component))
+}
+
+var discMarkerRe = regexp.MustCompile(`(?i)^(cd|disc|disk|dvd|volume)s?-?\s*\d+$`)
+
+// editionSignature reduces a title or directory to a stable signature over
+// the explicit variant markers it contains: live, remaster(ed), deluxe,
+// expanded, anniversary and special edition. Unmarked text classifies as
+// "original"; years and other free tokens never match.
+func editionSignature(text string) string {
+	tokens := editionTokens(text)
+	found := map[string]bool{}
+	hasSpecial := false
+	for _, token := range tokens {
+		switch {
+		case token == "live":
+			found["live"] = true
+		case strings.HasPrefix(token, "remaster"):
+			found["remaster"] = true
+		case token == "deluxe":
+			found["deluxe"] = true
+		case token == "expanded":
+			found["expanded"] = true
+		case token == "anniversary":
+			found["anniversary"] = true
+		case token == "special":
+			hasSpecial = true
+		}
+	}
+	if hasSpecial {
+		found["special edition"] = true
+	}
+	if len(found) == 0 {
+		return "original"
+	}
+	keys := make([]string, 0, len(found))
+	for key := range found {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "|")
+}
+
+func editionTokens(text string) []string {
+	var builder strings.Builder
+	for _, r := range strings.ToLower(text) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			builder.WriteRune(r)
+			continue
+		}
+		builder.WriteByte(' ')
+	}
+	return strings.Fields(builder.String())
+}
+
+// fileEdition classifies one remote file's album directory; the artist or
+// root path components around it are never inspected.
+func fileEdition(file slskd.File) string {
+	return editionSignature(albumDirOf(file.Filename))
+}
+
+// desiredEdition is the requested release edition: the resolved
+// ReleaseTitle, or the typed album as the fallback.
+func desiredEdition(w *Want) string {
+	if w.ReleaseTitle != "" {
+		return editionSignature(w.ReleaseTitle)
+	}
+	return editionSignature(w.Album)
+}
+
 // pickSource chooses the peer directory that best matches the release.
 // minCoverage is the fraction of the release track list a peer's files
 // must plausibly cover before anything is downloaded; below it the want
 // fails instead of pulling partial or tribute junk.
 const minCoverage = 0.6
-
-// fileTitleGuess extracts a comparable title from a soulseek filename:
-// extension and leading track numbers stripped.
-func fileTitleGuess(name string) string {
-	base := remoteName(name)
-	base = strings.TrimSuffix(base, filepath.Ext(base))
-	dash := strings.Index(base, " - ")
-	if dash >= 0 {
-		base = base[dash+3:]
-	}
-	trimmed := strings.TrimLeft(base, "0123456789 .-_")
-	if trimmed != "" {
-		base = trimmed
-	}
-	return base
-}
 
 // coverage is how well a peer's files cover a release track list: each
 // file is greedily matched to an unclaimed title and only reasonably
@@ -1897,17 +1981,17 @@ func coverageOf(files []slskd.File, titles []string) (float64, []slskd.File) {
 	used := make([]bool, len(titles))
 	matched := []slskd.File{}
 	for _, file := range files {
-		guess := strings.ToLower(fileTitleGuess(file.Filename))
+		guess := match.TitleFromFilename(file.Filename)
 		best, bestSim := -1, 0.0
 		for i, title := range titles {
 			if used[i] {
 				continue
 			}
-			if sim := match.Similarity(guess, strings.ToLower(title)); sim > bestSim {
+			if sim := match.Similarity(guess, title); sim > bestSim {
 				best, bestSim = i, sim
 			}
 		}
-		if best >= 0 && bestSim >= 0.5 {
+		if best >= 0 && bestSim >= match.FileTitleSim {
 			used[best] = true
 			matched = append(matched, file)
 		}
@@ -1951,7 +2035,7 @@ type offer struct {
 // across them (up to maxPoolLanes) for parallel downloads; lossy
 // formats never pool, since mp3 bitrates vary wildly per source while
 // flac is flac.
-func pickSource(search *slskd.Search, titles []string, trackCount int, excluded []string) (pickAssignments, error) {
+func pickSource(search *slskd.Search, titles []string, trackCount int, excluded []string, desired string) (pickAssignments, error) {
 	skip := map[string]bool{}
 	for _, peer := range excluded {
 		skip[peer] = true
@@ -1964,6 +2048,9 @@ func pickSource(search *slskd.Search, titles []string, trackCount int, excluded 
 		files := []slskd.File{}
 		for _, file := range response.Files {
 			if file.IsLocked || !audioExtensions[strings.ToLower(filepath.Ext(remoteName(file.Filename)))] {
+				continue
+			}
+			if fileEdition(file) != desired {
 				continue
 			}
 			files = append(files, file)
@@ -2124,14 +2211,14 @@ func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) 
 // fileIndex locates the track a soulseek file matches in the release
 // list, reusing the title matcher; -1 when nothing fits.
 func fileIndex(file slskd.File, titles []string) int {
-	guess := strings.ToLower(fileTitleGuess(file.Filename))
+	guess := match.TitleFromFilename(file.Filename)
 	best, bestSim := -1, 0.0
 	for i, title := range titles {
-		if sim := match.Similarity(guess, strings.ToLower(title)); sim > bestSim {
+		if sim := match.Similarity(guess, title); sim > bestSim {
 			best, bestSim = i, sim
 		}
 	}
-	if best < 0 || bestSim < 0.5 {
+	if best < 0 || bestSim < match.FileTitleSim {
 		return -1
 	}
 	return best

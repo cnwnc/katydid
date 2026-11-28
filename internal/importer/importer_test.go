@@ -807,6 +807,31 @@ func TestPairFilesRejectsDisagreeingTitles(t *testing.T) {
 	}
 }
 
+func TestPairFilesPairsArtistPrefixedFilesWithoutTags(t *testing.T) {
+	// no tags: fetch-side parsing (extension and artist prefix stripped,
+	// leading track numbers stripped) is what fetch reads these files
+	// as; pairFiles must not reject them for the filename alone
+	release := mbtest.SyntheticRelease("rel-artist", "rg-artist", "Test Album", "Test Artist", "2001-10-01",
+		mb.ReleaseMedia{Position: 1, Format: "CD", TrackCount: 2, Tracks: []mb.ReleaseTrack{
+			mbtest.Track(1, "Song (Remix)"), mbtest.Track(2, "Song"),
+		}})
+	files := []sourceFile{
+		{base: "Artist - Song (Remix).flac"},
+		{base: "Artist - Song.flac"},
+	}
+
+	pairing, unpaired, err := pairFiles(orderFiles(files), &release, nil)
+	if err != nil {
+		t.Fatalf("pairFiles: %v", err)
+	}
+	if len(unpaired) != 0 {
+		t.Fatalf("unpaired: %v, want nothing unpaired", unpaired)
+	}
+	if pairing[1] != 1 || pairing[2] != 2 {
+		t.Fatalf("pairing: %v, want 1->1 and 2->2", pairing)
+	}
+}
+
 func TestPairFilesEqualCountsAgreeingTitles(t *testing.T) {
 	release := mbtest.SyntheticRelease("rel-eq", "rg-eq", "Test Album", "Test Artist", "2001-10-01",
 		mb.ReleaseMedia{Position: 1, Format: "CD", TrackCount: 2, Tracks: []mb.ReleaseTrack{

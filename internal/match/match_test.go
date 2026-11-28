@@ -297,3 +297,34 @@ func syntheticTyped(id, primaryType string) mb.SearchRelease {
 	}{ID: id, Title: "Album", PrimaryType: primaryType}
 	return release
 }
+
+func TestTitleFromFilename(t *testing.T) {
+	cases := []struct {
+		name string
+		want string
+	}{
+		// artist prefix cut through the first " - "
+		{"Artist - Song (Remix).flac", "Song (Remix)"},
+		{"Artist - Song (feat. Guest).flac", "Song (feat. Guest)"},
+		// extension and leading track numbers stripped
+		{"01 Notres Langues.flac", "Notres Langues"},
+		{"02. Second Song.flac", "Second Song"},
+		{"01 - First Song.flac", "First Song"},
+		// track number and artist prefix together; fetch-side semantics
+		// keep the artist segment behind the first " - "
+		{"01 - Artist - Song (Remix).flac", "Artist - Song (Remix)"},
+		// normal titles pass through
+		{"Superdisc.flac", "Superdisc"},
+		{"01 - Artist - Song (Remix).mp3", "Artist - Song (Remix)"},
+		// slash and backslash paths
+		{"01 - Artist/Song (Remix).flac", "Song (Remix)"},
+		{`01 - Artist\Song (Remix).flac`, "Song (Remix)"},
+		{"Artist/01 - Song.flac", "Song"},
+		{`Artist\01 - Song.flac`, "Song"},
+	}
+	for _, tc := range cases {
+		if got := TitleFromFilename(tc.name); got != tc.want {
+			t.Errorf("TitleFromFilename(%q): got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

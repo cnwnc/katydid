@@ -1,6 +1,7 @@
 package match
 
 import (
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
@@ -19,6 +20,10 @@ const (
 	SpecifierArtistSim = 0.90
 	minSearchScore     = 40
 	maxAutoTrackTitles = 50
+	// FileTitleSim is the one similarity threshold both fetch and the
+	// importer apply when matching a filename-derived title to a track
+	// title, so the two paths cannot drift.
+	FileTitleSim = 0.5
 )
 
 // SpecifierAuto gates an auto-pick made from a bare specifier alone (no file
@@ -295,6 +300,25 @@ func Coverage(titles []string, release *mb.Release) float64 {
 		total += best
 	}
 	return total / float64(len(checked))
+}
+
+// TitleFromFilename extracts a comparable title from a soulseek-style
+// filename or path: the basename, extension and a leading artist prefix
+// (everything through the first " - ") removed, then leading track numbers
+// removed. Soulseek paths use backslash separators; slash forms work too.
+func TitleFromFilename(name string) string {
+	base := name
+	if index := strings.LastIndexAny(base, `/\`); index >= 0 {
+		base = base[index+1:]
+	}
+	base = strings.TrimSuffix(base, filepath.Ext(base))
+	if dash := strings.Index(base, " - "); dash >= 0 {
+		base = base[dash+3:]
+	}
+	if trimmed := strings.TrimLeft(base, "0123456789 .-_"); trimmed != "" {
+		base = trimmed
+	}
+	return base
 }
 
 func Similarity(a, b string) float64 {

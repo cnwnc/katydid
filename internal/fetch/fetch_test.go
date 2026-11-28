@@ -2517,3 +2517,299 @@ func TestMigrationHealsDuplicateEnqueuedAndStaleExclusions(t *testing.T) {
 		t.Fatalf("the import purge should have deleted the bound file: %v", err)
 	}
 }
+
+// editionResolver is autoTitlesResolver with the release candidate carrying
+// a title, so the want's ReleaseTitle reflects the edition requested.
+func editionResolver(title string, titles ...string) *fakeKatyd {
+	groups := []match.Candidate{{ReleaseID: "rg-1", TitleSim: 1, ArtistSim: 1}}
+	releases := []match.Candidate{{ReleaseID: "r1", TrackCount: len(titles), TitleSim: 1, ArtistSim: 1, TrackTitles: titles, Title: title}}
+	return &fakeKatyd{
+		resolve:         api.ResolveResponse{Candidates: groups, Auto: true},
+		resolveGroup:    api.ResolveResponse{Candidates: releases, Auto: true},
+		resolveGroupFor: "rg-1",
+	}
+}
+
+func TestFreshPickKeepsOnlyRequestedEdition(t *testing.T) {
+	// desired live edition; a full live source exists alongside two
+	// standard peers whose union covers the same tracks — the plan must
+	// never mix the editions, and must pick the live source
+	slskdFake := newFakeSlskd()
+	katydFake := editionResolver("Saetia (Live)", "vault", "orbit", "storm", "ground")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	if found.ReleaseTitle != "Saetia (Live)" {
+		t.Fatalf("ReleaseTitle = %q, want the live edition", found.ReleaseTitle)
+	}
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{
+		{Username: "livefull", HasFreeUploadSlot: true, Files: []slskd.File{
+			{Filename: `l\SAETIA (Live)\01 - vault.flac`, Size: 9},
+			{Filename: `l\SAETIA (Live)\02 - orbit.flac`, Size: 19},
+			{Filename: `l\SAETIA (Live)\03 - storm.flac`, Size: 29},
+			{Filename: `l\SAETIA (Live)\04 - ground.flac`, Size: 39},
+		}},
+		{Username: "orig1", Files: []slskd.File{
+			{Filename: `o1\Belly Live\SAETIA\01 - vault.flac`, Size: 10},
+			{Filename: `o1\Belly Live\SAETIA\02 - orbit.flac`, Size: 20},
+		}},
+		{Username: "orig2", Files: []slskd.File{
+			{Filename: `o2\SAETIA\03 - storm.flac`, Size: 30},
+			{Filename: `o2\SAETIA\04 - ground.flac`, Size: 40},
+		}},
+	}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q, want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 4 {
+		t.Fatalf("enqueued %d files, want all four tracks from the live source", len(found.Enqueued))
+	}
+	for _, file := range found.Enqueued {
+		if found.Owners[file.Filename] != "livefull" {
+			t.Fatalf("file %q should belong to livefull: owners %v", file.Filename, found.Owners)
+		}
+	}
+	if len(slskdFake.enqueued["livefull"]) != 4 {
+		t.Fatalf("livefull enqueued %d files, want 4", len(slskdFake.enqueued["livefull"]))
+	}
+	if len(slskdFake.enqueued["orig1"]) != 0 || len(slskdFake.enqueued["orig2"]) != 0 {
+		t.Fatalf("standard editions must not contribute: %v", slskdFake.enqueued)
+	}
+}
+
+func TestFreshPickFailsWhenOnlyOtherEditionExists(t *testing.T) {
+	// no live source at all: the want must fail, not quietly take the
+	// standard edition
+	slskdFake := newFakeSlskd()
+	katydFake := editionResolver("Saetia (Live)", "vault", "orbit")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username: "standard", Files: []slskd.File{
+			{Filename: `s\SAETIA\01 - vault.flac`, Size: 9},
+			{Filename: `s\SAETIA\02 - orbit.flac`, Size: 19},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateFailed {
+		t.Fatalf("state %q err %q, want failed", found.State, found.Error)
+	}
+	if len(slskdFake.enqueued["standard"]) != 0 {
+		t.Fatalf("standard files must not be enqueued: %v", slskdFake.enqueued)
+	}
+}
+
+func TestFailoverRejectsMismatchedReplacementEdition(t *testing.T) {
+	// a standard-edition want whose only replacement is in a live
+	// directory must stay unplanned and fail loudly
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{
+		{Username: "flacA", Files: []slskd.File{
+			{Filename: `a\SAETIA\01 - vault.flac`, Size: 9},
+			{Filename: `a\SAETIA\02 - orbit.flac`, Size: 19},
+		}},
+		{Username: "flacB", Files: []slskd.File{
+			{Filename: `b\SAETIA\03 - storm.flac`, Size: 29},
+			{Filename: `b\SAETIA\04 - ground.flac`, Size: 39},
+		}},
+		{Username: "liveC", Files: []slskd.File{
+			{Filename: `live\SAETIA (Live)\01 - vault.flac`, Size: 10},
+			{Filename: `live\SAETIA (Live)\02 - orbit.flac`, Size: 20},
+		}},
+	}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.Owners[`a\SAETIA\01 - vault.flac`] != "flacA" || found.Owners[`b\SAETIA\03 - storm.flac`] != "flacB" {
+		t.Fatalf("initial split wrong: %v", found.Owners)
+	}
+	// flacA permanently refuses its files: the per-slot failover must
+	// not swap them for live-edition files
+	slskdFake.downloads = []slskd.UserResponse{failedTransfers("flacA", map[string]int64{
+		`a\SAETIA\01 - vault.flac`: 9,
+		`a\SAETIA\02 - orbit.flac`: 19,
+	}, "File not shared.")}
+	for i := 0; i < 4; i++ {
+		orchestrator.Tick(context.Background())
+	}
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateSearching {
+		t.Fatalf("state %q, want searching after burnout", found.State)
+	}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateFailed {
+		t.Fatalf("state %q err %q, want failed (no compatible replacement)", found.State, found.Error)
+	}
+	if !strings.Contains(found.Error, "no source left") {
+		t.Fatalf("error %q should say no source left", found.Error)
+	}
+	for _, file := range found.Enqueued {
+		if strings.Contains(file.Filename, "(Live)") {
+			t.Fatalf("live replacement must not be enqueued: %v", found.Enqueued)
+		}
+	}
+}
+
+func TestFreshPickKeepsOnlyRequestedOriginalEdition(t *testing.T) {
+	// desired standard/original release; (2011 Remaster) sources offer the
+	// same track titles alongside a usable original source — the plan
+	// must take only the original source
+	slskdFake := newFakeSlskd()
+	katydFake := editionResolver("Saetia", "vault", "orbit", "storm", "ground")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	if found.ReleaseTitle != "Saetia" {
+		t.Fatalf("ReleaseTitle = %q, want the standard title", found.ReleaseTitle)
+	}
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{
+		{Username: "remasterfull", HasFreeUploadSlot: true, Files: []slskd.File{
+			{Filename: `l\SAETIA (2011 Remaster)\01 - vault.flac`, Size: 9},
+			{Filename: `l\SAETIA (2011 Remaster)\02 - orbit.flac`, Size: 19},
+			{Filename: `l\SAETIA (2011 Remaster)\03 - storm.flac`, Size: 29},
+			{Filename: `l\SAETIA (2011 Remaster)\04 - ground.flac`, Size: 39},
+		}},
+		{Username: "origfull", HasFreeUploadSlot: true, Files: []slskd.File{
+			{Filename: `o\SAETIA\01 - vault.flac`, Size: 10},
+			{Filename: `o\SAETIA\02 - orbit.flac`, Size: 20},
+			{Filename: `o\SAETIA\03 - storm.flac`, Size: 30},
+			{Filename: `o\SAETIA\04 - ground.flac`, Size: 40},
+		}},
+	}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q, want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 4 {
+		t.Fatalf("enqueued %d files, want the four tracks from the original source", len(found.Enqueued))
+	}
+	for _, file := range found.Enqueued {
+		if found.Owners[file.Filename] != "origfull" {
+			t.Fatalf("file %q should belong to origfull: owners %v", file.Filename, found.Owners)
+		}
+	}
+	if len(slskdFake.enqueued["origfull"]) != 4 {
+		t.Fatalf("origfull enqueued %d files, want 4", len(slskdFake.enqueued["origfull"]))
+	}
+	if len(slskdFake.enqueued["remasterfull"]) != 0 {
+		t.Fatalf("remastered editions must not contribute: %v", slskdFake.enqueued["remasterfull"])
+	}
+}
+
+func TestFreshPickKeepsRequestedLiveMultiDisc(t *testing.T) {
+	// desired live edition laid out with CD 1 / Disc 2 disc-subdirectory
+	// layouts, pooled across live sources; a remastered CD-layout source
+	// must never enter the pool
+	slskdFake := newFakeSlskd()
+	katydFake := editionResolver("Saetia (Live)", "vault", "orbit", "storm", "ground")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{
+		{Username: "liveCD", Files: []slskd.File{
+			{Filename: `l1\SAETIA (Live)\CD 1\01 - vault.flac`, Size: 9},
+			{Filename: `l1\SAETIA (Live)\CD 1\02 - orbit.flac`, Size: 19},
+		}},
+		{Username: "liveDisc", Files: []slskd.File{
+			{Filename: `l2\SAETIA (Live)\Disc 2\03 - storm.flac`, Size: 29},
+			{Filename: `l2\SAETIA (Live)\Disc 2\04 - ground.flac`, Size: 39},
+		}},
+		{Username: "remasterCD", Files: []slskd.File{
+			{Filename: `r\SAETIA (2011 Remaster)\CD 1\01 - vault.flac`, Size: 10},
+			{Filename: `r\SAETIA (2011 Remaster)\Disc 2\02 - orbit.flac`, Size: 20},
+		}},
+	}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q, want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 4 {
+		t.Fatalf("enqueued %d files, want all four live tracks", len(found.Enqueued))
+	}
+	for _, file := range found.Enqueued {
+		if strings.Contains(file.Filename, "Remaster") || !strings.Contains(file.Filename, "(Live)") {
+			t.Fatalf("unexpected file in selection: %q", file.Filename)
+		}
+	}
+	// the pool splits the two discs across the two live lanes
+	if found.Owners[`l1\SAETIA (Live)\CD 1\01 - vault.flac`] != "liveCD" ||
+		found.Owners[`l1\SAETIA (Live)\CD 1\02 - orbit.flac`] != "liveCD" ||
+		found.Owners[`l2\SAETIA (Live)\Disc 2\03 - storm.flac`] != "liveDisc" ||
+		found.Owners[`l2\SAETIA (Live)\Disc 2\04 - ground.flac`] != "liveDisc" {
+		t.Fatalf("pool lanes wrong: owners %v", found.Owners)
+	}
+	if len(slskdFake.enqueued["liveCD"]) != 2 || len(slskdFake.enqueued["liveDisc"]) != 2 {
+		t.Fatalf("live lanes wrong: %v", slskdFake.enqueued)
+	}
+	if len(slskdFake.enqueued["remasterCD"]) != 0 {
+		t.Fatalf("remastered disc layout must not contribute: %v", slskdFake.enqueued["remasterCD"])
+	}
+}
+
+func TestFreshPickRecognizesDVDDiscDirectories(t *testing.T) {
+	// a DVD 1 disc-directory layout must resolve to the album directory, not
+	// be treated as the album itself: the live source is usable, and a
+	// remastered source with the same layout is still rejected
+	slskdFake := newFakeSlskd()
+	katydFake := editionResolver("Saetia (Live)", "vault", "orbit")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{
+		{Username: "liveDVD", HasFreeUploadSlot: true, Files: []slskd.File{
+			{Filename: `l\SAETIA (Live)\DVD 1\01 - vault.flac`, Size: 9},
+			{Filename: `l\SAETIA (Live)\DVD 1\02 - orbit.flac`, Size: 19},
+		}},
+		{Username: "remasterDVD", Files: []slskd.File{
+			{Filename: `r\SAETIA (2011 Remaster)\DVD 1\01 - vault.flac`, Size: 10},
+			{Filename: `r\SAETIA (2011 Remaster)\DVD 1\02 - orbit.flac`, Size: 20},
+		}},
+	}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state %q err %q, want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 2 {
+		t.Fatalf("enqueued %d files, want both tracks from the live DVD source", len(found.Enqueued))
+	}
+	for _, file := range found.Enqueued {
+		if found.Owners[file.Filename] != "liveDVD" {
+			t.Fatalf("file %q should belong to liveDVD: owners %v", file.Filename, found.Owners)
+		}
+	}
+	if len(slskdFake.enqueued["liveDVD"]) != 2 {
+		t.Fatalf("liveDVD enqueued %d files, want 2", len(slskdFake.enqueued["liveDVD"]))
+	}
+	if len(slskdFake.enqueued["remasterDVD"]) != 0 {
+		t.Fatalf("remastered DVD-layout files must not enter the selection: %v", slskdFake.enqueued["remasterDVD"])
+	}
+}

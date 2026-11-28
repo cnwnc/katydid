@@ -366,7 +366,7 @@ func buildRemap(pick int, ordered []sourceFile, release *mb.Release, pairing map
 		table.Files = append(table.Files, RemapFile{
 			Index: i + 1,
 			File:  file.base,
-			Title: firstNonEmpty(file.tags.Title, titleFromFilename(file.base)),
+			Title: firstNonEmpty(file.tags.Title, match.TitleFromFilename(file.base)),
 		})
 	}
 	for i, track := range release.FlattenedTracks() {
@@ -554,21 +554,11 @@ func buildEvidence(files []sourceFile, req Request) (match.Evidence, error) {
 	for _, file := range sortFiles(files) {
 		title := file.tags.Title
 		if title == "" {
-			title = titleFromFilename(file.base)
+			title = match.TitleFromFilename(file.base)
 		}
 		evidence.TrackTitles = append(evidence.TrackTitles, title)
 	}
 	return evidence, nil
-}
-
-// titleFromFilename recovers a track title from "01 Notres Langues.flac".
-func titleFromFilename(base string) string {
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	trimmed := strings.TrimLeft(stem, " 0123456789-")
-	if trimmed == "" {
-		return stem
-	}
-	return strings.TrimSpace(trimmed)
 }
 
 func firstString(values []string, fallback []string) string {
@@ -705,7 +695,7 @@ func (m *Manager) publish(req Request, release *mb.Release, files []sourceFile, 
 		}
 		copied = append(copied, stagedFile{base: file.base, ext: file.ext, tags: file.tags})
 		releaseTrack := flattened[trackIndex-1]
-		oldTitle := firstNonEmpty(file.tags.Title, titleFromFilename(file.base))
+		oldTitle := firstNonEmpty(file.tags.Title, match.TitleFromFilename(file.base))
 		if match.Similarity(oldTitle, releaseTrack.Title) < 1.0 {
 			titleChanges = append(titleChanges, fmt.Sprintf("title: %s -> %s", oldTitle, releaseTrack.Title))
 		}
@@ -1110,7 +1100,7 @@ func pairFiles(ordered []sourceFile, release *mb.Release, overrides map[int]int)
 		if _, forced := pairing[fileIndex]; forced {
 			continue
 		}
-		fileTitle := firstNonEmpty(file.tags.Title, titleFromFilename(file.base))
+		fileTitle := firstNonEmpty(file.tags.Title, match.TitleFromFilename(file.base))
 		index := -1
 		if file.tags.DiscNumber != 0 && file.tags.TrackNumber != 0 {
 			for j, track := range tracks {
@@ -1136,7 +1126,7 @@ func pairFiles(ordered []sourceFile, release *mb.Release, overrides map[int]int)
 					best, bestSim = j, sim
 				}
 			}
-			if bestSim >= 0.6 {
+			if bestSim >= match.FileTitleSim {
 				index = best
 			}
 		}
