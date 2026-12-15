@@ -310,12 +310,16 @@ func (b *Bot) onPick(s *discordgo.Session, i *discordgo.InteractionCreate, relea
 	want, err := b.fetchd.Add(add)
 	if err != nil {
 		b.log.Printf("add want %s: %v", label, err)
-		b.updateWebhookComponents(s, i.Interaction.Token, componentMessageID(i),
-			"Could not queue "+label+". Try again.", retryCancelComponents(customAdd+releaseID))
+		if err := b.updateWebhookComponents(s, i.Interaction.Token, componentMessageID(i),
+			"Could not queue "+label+". Try again.", retryCancelComponents(customAdd+releaseID)); err != nil {
+			b.log.Note("pick:"+releaseID, "queue failure edit %s: %v", label, err)
+		}
 		return
 	}
 	b.consume(componentMessageID(i))
-	b.updateWebhook(s, i.Interaction.Token, componentMessageID(i), statusLine(want))
+	if err := b.updateWebhook(s, i.Interaction.Token, componentMessageID(i), statusLine(want)); err != nil {
+		b.log.Note("pick:"+releaseID, "queue edit %s: %v", label, err)
+	}
 	b.startPoll(s, i.Interaction.Token, want)
 }
 
