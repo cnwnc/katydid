@@ -2,8 +2,10 @@ package mb
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +73,87 @@ func newTestClient(serverURL, cacheDir string) *Client {
 	client := New(serverURL, cacheDir, false)
 	client.SetRequestInterval(5 * time.Millisecond)
 	return client
+}
+
+func TestBuildQueryFields(t *testing.T) {
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"artist empty", BuildQuery("", "Album"), `release:"Album"`},
+		{"album empty", BuildQuery("Artist", ""), `artist:"Artist"`},
+		{"both empty", BuildQuery("", ""), ""},
+		{"group artist empty", BuildGroupQuery("", "Album"), `releasegroup:"Album"`},
+		{"album query", BuildAlbumQuery("Album"), `release:"Album"`},
+		{"group album query", BuildGroupAlbumQuery("Album"), `releasegroup:"Album"`},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+func TestTopGenresLimit(t *testing.T) {
+	release := &Release{Genres: []Genre{
+		{Name: "ambient", Count: 2},
+		{Name: "electronic", Count: 1},
+	}}
+	if got := release.TopGenres(0); len(got) != 0 {
+		t.Errorf("TopGenres(0) = %v, want len 0", got)
+	}
+	if got := release.TopGenres(1); len(got) != 1 {
+		t.Errorf("TopGenres(1) = %v, want len 1", got)
+	}
+	if got := release.TopGenres(5); len(got) != 2 {
+		t.Errorf("TopGenres(5) = %v, want len 2", got)
+	}
+}
+
+func TestNoCacheDoesNotWrite(t *testing.T) {
+	server, _ := fixtureServer(t)
+	cacheDir := t.TempDir()
+	client := newTestClient(server.URL, cacheDir)
+	client.noCache = true
+
+	if _, err := client.SearchReleases(context.Background(), BuildQuery("Saetia", "Saetia")); err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("read cache dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("cache dir has %d entries, want 0", len(entries))
+	}
+}
+
+func TestCorruptCacheRefetches(t *testing.T) {
+	server, seen := fixtureServer(t)
+	cacheDir := t.TempDir()
+	client := newTestClient(server.URL, cacheDir)
+
+	query := BuildQuery("Saetia", "Saetia")
+	path := "/ws/2/release?query=" + url.QueryEscape(query) + "&fmt=json&limit=50"
+	cacheFile := client.cachePath(server.URL + path)
+	if err := os.WriteFile(cacheFile, []byte("{not json"), 0o644); err != nil {
+		t.Fatalf("write corrupt cache: %v", err)
+	}
+
+	if _, err := client.SearchReleases(context.Background(), query); err != nil {
+		t.Fatalf("search with corrupt cache: %v", err)
+	}
+	if len(seen.URIs) != 1 {
+		t.Errorf("requests: got %d, want 1", len(seen.URIs))
+	}
+	data, err := os.ReadFile(cacheFile)
+	if err != nil {
+		t.Fatalf("read cache file: %v", err)
+	}
+	if !json.Valid(data) {
+		t.Errorf("cache file does not contain valid JSON: %q", data)
+	}
 }
 
 func TestSearchReleasesParsesFixture(t *testing.T) {

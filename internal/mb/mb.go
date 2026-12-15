@@ -56,7 +56,30 @@ func New(base, cacheDir string, noCache bool) *Client {
 }
 
 func BuildQuery(artist, album string) string {
-	return fmt.Sprintf("artist:%s AND release:%s", quoteTerm(artist), quoteTerm(album))
+	switch {
+	case artist != "" && album != "":
+		return fmt.Sprintf("artist:%s AND release:%s", quoteTerm(artist), quoteTerm(album))
+	case album != "":
+		return BuildAlbumQuery(album)
+	case artist != "":
+		return fmt.Sprintf("artist:%s", quoteTerm(artist))
+	default:
+		return ""
+	}
+}
+
+func BuildAlbumQuery(album string) string {
+	if album == "" {
+		return ""
+	}
+	return fmt.Sprintf("release:%s", quoteTerm(album))
+}
+
+func BuildGroupAlbumQuery(album string) string {
+	if album == "" {
+		return ""
+	}
+	return fmt.Sprintf("releasegroup:%s", quoteTerm(album))
 }
 
 func quoteTerm(value string) string {
@@ -223,6 +246,9 @@ func (r *Release) OriginalDate() string {
 
 // TopGenres returns up to n genre names, most voted first.
 func (r *Release) TopGenres(n int) []string {
+	if n <= 0 {
+		return nil
+	}
 	sorted := make([]Genre, len(r.Genres))
 	copy(sorted, r.Genres)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -233,11 +259,11 @@ func (r *Release) TopGenres(n int) []string {
 	})
 	out := []string{}
 	for _, genre := range sorted {
+		if len(out) >= n {
+			break
+		}
 		if genre.Name != "" {
 			out = append(out, genre.Name)
-		}
-		if len(out) == n {
-			break
 		}
 	}
 	return out
@@ -274,7 +300,7 @@ func (c *Client) SetMaxRetries(n int) {
 }
 
 func (c *Client) SearchReleases(ctx context.Context, query string) ([]SearchRelease, error) {
-	path := "/ws/2/release?query=" + url.QueryEscape(query) + "&fmt=json&limit=25"
+	path := "/ws/2/release?query=" + url.QueryEscape(query) + "&fmt=json&limit=50"
 	var out struct {
 		Releases []SearchRelease `json:"releases"`
 	}
@@ -299,13 +325,16 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return err
 	}
-	if !cached {
-		body, err = c.fetch(ctx, requestURL)
-		if err != nil {
-			return err
+	if cached {
+		if err := json.Unmarshal(body, out); err == nil {
+			return nil
 		}
-		c.write(requestURL, body)
 	}
+	body, err = c.fetch(ctx, requestURL)
+	if err != nil {
+		return err
+	}
+	c.write(requestURL, body)
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
@@ -438,7 +467,7 @@ func (c *Client) read(requestURL string) (body []byte, cached bool, err error) {
 }
 
 func (c *Client) write(requestURL string, body []byte) {
-	if c.cacheDir == "" {
+	if c.cacheDir == "" || c.noCache {
 		return
 	}
 	path := c.cachePath(requestURL)
@@ -479,12 +508,21 @@ func (g *SearchReleaseGroup) Artist() string {
 
 // BuildGroupQuery builds a release-group search for artist and group title.
 func BuildGroupQuery(artist, album string) string {
-	return fmt.Sprintf("artist:%s AND releasegroup:%s", quoteTerm(artist), quoteTerm(album))
+	switch {
+	case artist != "" && album != "":
+		return fmt.Sprintf("artist:%s AND releasegroup:%s", quoteTerm(artist), quoteTerm(album))
+	case album != "":
+		return BuildGroupAlbumQuery(album)
+	case artist != "":
+		return fmt.Sprintf("artist:%s", quoteTerm(artist))
+	default:
+		return ""
+	}
 }
 
 // SearchReleaseGroups searches musicbrainz release groups by name.
 func (c *Client) SearchReleaseGroups(ctx context.Context, query string) ([]SearchReleaseGroup, error) {
-	path := "/ws/2/release-group?query=" + url.QueryEscape(query) + "&fmt=json&limit=25"
+	path := "/ws/2/release-group?query=" + url.QueryEscape(query) + "&fmt=json&limit=50"
 	var out struct {
 		ReleaseGroups []SearchReleaseGroup `json:"release-groups"`
 	}
