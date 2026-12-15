@@ -138,11 +138,22 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 // cancel takes a form POST (the viewer's kill button) or JSON; a form
 // post redirects back to the list, Post/Redirect/Get style.
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		writeError(w, http.StatusBadRequest, "parse form: "+err.Error())
-		return
+	var id string
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var req decideRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "decode request body: "+err.Error())
+			return
+		}
+		id = req.ID
+	} else {
+		if err := r.ParseForm(); err != nil {
+			writeError(w, http.StatusBadRequest, "parse form: "+err.Error())
+			return
+		}
+		id = r.FormValue("id")
 	}
-	id := r.FormValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "id is required")
 		return

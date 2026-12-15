@@ -1895,6 +1895,57 @@ func TestCancelEndpointFormAndJSON(t *testing.T) {
 	if got := find(t, orchestrator, want.ID); got.State != fetch.StateFailed {
 		t.Fatalf("form cancel should fail the want: %q", got.State)
 	}
+
+	jsonFake := newFakeSlskd()
+	jsonOrchestrator, jsonWant := twoPeerWant(t, jsonFake)
+	jsonServer := &fetch.Server{Orchestrator: jsonOrchestrator}
+	body := strings.NewReader(`{"id":"` + jsonWant.ID + `"}`)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/want/cancel", body)
+	req.Header.Set("Content-Type", "application/json")
+	jsonServer.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("json cancel should return 200: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := find(t, jsonOrchestrator, jsonWant.ID); got.State != fetch.StateFailed {
+		t.Fatalf("json cancel should fail the want: %q", got.State)
+	}
+}
+
+func TestWantsSnapshotIsIndependent(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	state := `{"schema":1,"wants":[{"id":"w1","artist":"saetia","album":"saetia","state":"downloading","notes":["keep"],"paths":{"remote":"/local"}}]}`
+	if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	store, err := fetch.OpenStore(statePath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	orchestrator := fetch.New(store, fetch.Config{})
+
+	wants := orchestrator.Wants()
+	if len(wants) != 1 {
+		t.Fatalf("want count = %d, want 1", len(wants))
+	}
+	wants[0].Notes = append(wants[0].Notes, "mutated snapshot")
+	wants[0].Paths["extra"] = "path"
+	wants[0].Paths["remote"] = "/changed"
+
+	stored, ok := orchestrator.Want("w1")
+	if !ok {
+		t.Fatalf("want w1 vanished")
+	}
+	if len(stored.Notes) != 1 || stored.Notes[0] != "keep" {
+		t.Fatalf("snapshot notes leaked into stored want: %v", stored.Notes)
+	}
+	if len(stored.Paths) != 1 || stored.Paths["remote"] != "/local" {
+		t.Fatalf("snapshot paths leaked into stored want: %v", stored.Paths)
+	}
+	if _, ok := stored.Paths["extra"]; ok {
+		t.Fatalf("snapshot path entry leaked into stored want: %v", stored.Paths)
+	}
 }
 
 func TestViewerRowStates(t *testing.T) {

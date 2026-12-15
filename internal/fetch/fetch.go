@@ -211,23 +211,6 @@ func (s *Store) Save() error {
 	return nil
 }
 
-func (s *Store) snapshot() []Want {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]Want, len(s.Want.Wants))
-	copy(out, s.Want.Wants)
-	return out
-}
-
-func (s *Store) byID(id string) (Want, bool) {
-	for _, want := range s.Want.Wants {
-		if want.ID == id {
-			return want, true
-		}
-	}
-	return Want{}, false
-}
-
 func (s *Store) put(updated Want) {
 	for i, want := range s.Want.Wants {
 		if want.ID == updated.ID {
@@ -313,6 +296,82 @@ type Spec struct {
 
 // Add records a new want. A non-empty GroupID pins the release group and
 // skips the group search. Resolution happens on the next tick.
+func cloneSlice[T any](in []T) []T {
+	if in == nil {
+		return nil
+	}
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneMap[K comparable, V any](in map[K]V) map[K]V {
+	if in == nil {
+		return nil
+	}
+	out := make(map[K]V, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneWant(w Want) Want {
+	out := w
+	out.TrackTitles = cloneSlice(w.TrackTitles)
+	if w.Candidates != nil {
+		out.Candidates = make([]match.Candidate, len(w.Candidates))
+		for i, candidate := range w.Candidates {
+			out.Candidates[i] = candidate
+			out.Candidates[i].TrackTitles = cloneSlice(candidate.TrackTitles)
+			out.Candidates[i].Formats = cloneSlice(candidate.Formats)
+		}
+	}
+	out.Enqueued = cloneSlice(w.Enqueued)
+	out.Abandoned = cloneSlice(w.Abandoned)
+	out.ExcludedPeers = cloneSlice(w.ExcludedPeers)
+	out.Notes = cloneSlice(w.Notes)
+	out.Paths = cloneMap(w.Paths)
+	out.Owners = cloneMap(w.Owners)
+	out.Excluded = cloneMap(w.Excluded)
+	out.Slots = cloneMap(w.Slots)
+	out.Attempts = cloneMap(w.Attempts)
+	out.PeerSince = cloneMap(w.PeerSince)
+	out.PeerProgress = cloneMap(w.PeerProgress)
+	out.PeerPlace = cloneMap(w.PeerPlace)
+	out.PeerBytes = cloneMap(w.PeerBytes)
+	if w.SlotDead != nil {
+		out.SlotDead = make(map[int][]string, len(w.SlotDead))
+		for slot, peers := range w.SlotDead {
+			out.SlotDead[slot] = cloneSlice(peers)
+		}
+	}
+	return out
+}
+
+func (o *Orchestrator) snapshotLocked() []Want {
+	out := make([]Want, len(o.store.Want.Wants))
+	for i, want := range o.store.Want.Wants {
+		out[i] = cloneWant(want)
+	}
+	return out
+}
+
+func (o *Orchestrator) snapshot() []Want {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.snapshotLocked()
+}
+
+func (o *Orchestrator) byIDLocked(id string) (Want, bool) {
+	for _, want := range o.store.Want.Wants {
+		if want.ID == id {
+			return cloneWant(want), true
+		}
+	}
+	return Want{}, false
+}
+
 func (o *Orchestrator) Add(spec Spec) (Want, error) {
 	if spec.Artist == "" || spec.Album == "" {
 		return Want{}, errors.New("artist and album are required")
@@ -336,6 +395,7 @@ func (o *Orchestrator) Add(spec Spec) (Want, error) {
 	}
 	o.store.Want.Wants = append(o.store.Want.Wants, want)
 	if err := o.store.Save(); err != nil {
+		o.store.Want.Wants = o.store.Want.Wants[:len(o.store.Want.Wants)-1]
 		return Want{}, err
 	}
 	return want, nil
@@ -343,15 +403,14 @@ func (o *Orchestrator) Add(spec Spec) (Want, error) {
 
 // Wants returns all wants, oldest first.
 func (o *Orchestrator) Wants() []Want {
-	return o.store.snapshot()
+	return o.snapshot()
 }
 
 // Want returns one want by id.
 func (o *Orchestrator) Want(id string) (Want, bool) {
-	o.store.mu.Lock()
-	defer o.store.mu.Unlock()
-	want, ok := o.store.byID(id)
-	return want, ok
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.byIDLocked(id)
 }
 
 // Decide resolves either a needs_release want (pick into its stored
@@ -359,7 +418,7 @@ func (o *Orchestrator) Want(id string) (Want, bool) {
 func (o *Orchestrator) Decide(ctx context.Context, id string, pick int, skip bool) (Want, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	want, ok := o.store.byID(id)
+	want, ok := o.byIDLocked(id)
 	if !ok {
 		return Want{}, fmt.Errorf("no want with id %s", id)
 	}
@@ -401,7 +460,7 @@ func (o *Orchestrator) Decide(ctx context.Context, id string, pick int, skip boo
 func (o *Orchestrator) Remove(id string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	want, ok := o.store.byID(id)
+	want, ok := o.byIDLocked(id)
 	if !ok {
 		return fmt.Errorf("no want with id %s", id)
 	}
@@ -430,7 +489,7 @@ func (o *Orchestrator) Remove(id string) error {
 func (o *Orchestrator) Cancel(id string) (Want, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	want, ok := o.store.byID(id)
+	want, ok := o.byIDLocked(id)
 	if !ok {
 		return Want{}, fmt.Errorf("no want with id %s", id)
 	}
@@ -448,7 +507,7 @@ func (o *Orchestrator) Cancel(id string) (Want, error) {
 	if err := o.store.Save(); err != nil {
 		fmt.Fprintf(os.Stderr, "fetchd: persist state: %v\n", err)
 	}
-	updated, ok := o.store.byID(id)
+	updated, ok := o.byIDLocked(id)
 	if !ok {
 		return Want{}, fmt.Errorf("no want with id %s", id)
 	}
@@ -458,7 +517,7 @@ func (o *Orchestrator) Cancel(id string) (Want, error) {
 // Tick advances every active want by one step. The daemon calls it on a
 // ticker; tests call it directly.
 func (o *Orchestrator) Tick(ctx context.Context) {
-	for _, want := range o.store.snapshot() {
+	for _, want := range o.snapshot() {
 		switch want.State {
 		case StateQueued:
 			o.resolve(ctx, want)
@@ -485,7 +544,7 @@ func (o *Orchestrator) reap() {
 	if terminal == 0 {
 		terminal = defaultExpireTerminal
 	}
-	for _, want := range o.store.snapshot() {
+	for _, want := range o.snapshot() {
 		switch want.State {
 		case StateNeedsPick:
 			if time.Since(want.UpdatedAt) <= decision {
@@ -514,13 +573,20 @@ const (
 func (o *Orchestrator) withWant(want Want, mutate func(*Want) error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if err := mutate(&want); err != nil {
-		want.State = StateFailed
-		want.Error = err.Error()
-		o.stopSearch(&want)
-		o.purgeDownloads(&want)
+	current, ok := o.byIDLocked(want.ID)
+	if !ok {
+		return
 	}
-	o.store.put(want)
+	if current.State != want.State {
+		return
+	}
+	if err := mutate(&current); err != nil {
+		current.State = StateFailed
+		current.Error = err.Error()
+		o.stopSearch(&current)
+		o.purgeDownloads(&current)
+	}
+	o.store.put(current)
 	if err := o.store.Save(); err != nil {
 		fmt.Fprintf(os.Stderr, "fetchd: persist state: %v\n", err)
 	}
@@ -612,21 +678,6 @@ func (o *Orchestrator) alreadyOwned(w *Want) bool {
 		return true
 	}
 	return false
-}
-
-func (o *Orchestrator) beginSearchLocked(ctx context.Context, want Want) (Want, error) {
-	err := o.beginSearch(ctx, &want)
-	if err != nil {
-		want.State = StateFailed
-		want.Error = err.Error()
-	}
-	o.store.put(want)
-	if err == nil {
-		err = o.store.Save()
-	} else {
-		_ = o.store.Save()
-	}
-	return want, err
 }
 
 func searchQueries(w *Want) []string {
@@ -1565,6 +1616,10 @@ func (o *Orchestrator) bindPaths(w *Want) error {
 	// drop them so the slots re-bind or fail by name
 	for name, path := range w.Paths {
 		if _, err := os.Stat(path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "fetchd: stat bound file %s: %v\n", path, err)
+				continue
+			}
 			delete(w.Paths, name)
 			w.Notes = append(w.Notes, "downloaded file vanished: "+filepath.Base(path)+"; rebinding")
 		}
@@ -1774,7 +1829,7 @@ func dropStaging(w *Want) {
 func (o *Orchestrator) purgeDownloads(w *Want) {
 	shared := map[string]bool{}
 	claimed := map[string]bool{}
-	for _, other := range o.store.snapshot() {
+	for _, other := range o.snapshotLocked() {
 		if other.ID == w.ID {
 			continue
 		}
@@ -1814,7 +1869,7 @@ func (o *Orchestrator) purgeDownloads(w *Want) {
 		names[foldName(filepath.Base(remoteName(file.Filename)))] = true
 	}
 	if len(names) > 0 {
-		_ = filepath.WalkDir(o.cfg.DownloadsDir, func(path string, entry os.DirEntry, err error) error {
+		if err := filepath.WalkDir(o.cfg.DownloadsDir, func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
 				if os.IsNotExist(err) {
 					return nil
@@ -1860,7 +1915,9 @@ func (o *Orchestrator) purgeDownloads(w *Want) {
 			freed += info.Size()
 			dirs[filepath.Dir(path)] = true
 			return nil
-		})
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "fetchd: sweep %s: %v\n", w.ID, err)
+		}
 	}
 	for dir := range dirs {
 		for dir != o.cfg.DownloadsDir && strings.HasPrefix(dir, o.cfg.DownloadsDir) {
@@ -1901,7 +1958,7 @@ func (o *Orchestrator) abandonLiveTransfers(w *Want) {
 		names[file.Filename] = true
 	}
 	live := map[string]bool{}
-	for _, other := range o.store.snapshot() {
+	for _, other := range o.snapshotLocked() {
 		if other.ID == w.ID {
 			continue
 		}
@@ -2606,6 +2663,7 @@ func (o *Orchestrator) absorbResult(want *Want, result importer.Result) error {
 		want.DecisionToken = result.Decision.Token
 	case "skipped":
 		want.State = StateSkipped
+		want.DecisionToken = ""
 		o.purgeDownloads(want)
 	default:
 		return fmt.Errorf("unexpected import status %q", result.Status)
@@ -2619,7 +2677,9 @@ func (o *Orchestrator) stopSearch(want *Want) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = o.cfg.Slskd.DeleteSearch(ctx, want.SearchID)
+	if err := o.cfg.Slskd.DeleteSearch(ctx, want.SearchID); err != nil && !slskd.ServerDown(err) {
+		fmt.Fprintf(os.Stderr, "fetchd: delete search %s: %v\n", want.SearchID, err)
+	}
 	want.SearchID = ""
 }
 
