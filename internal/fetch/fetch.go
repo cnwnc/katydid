@@ -1202,6 +1202,12 @@ func (o *Orchestrator) dropStalledPeers(ctx context.Context, w *Want, byOwner ma
 		if w.Excluded == nil {
 			w.Excluded = map[string]string{}
 		}
+		succeeded := map[string]bool{}
+		for _, transfer := range files {
+			if slskd.TransferSucceeded(transfer.State) {
+				succeeded[transfer.Filename] = true
+			}
+		}
 		for _, file := range w.Enqueued {
 			fileOwner := w.Owners[file.Filename]
 			if fileOwner == "" {
@@ -1211,6 +1217,9 @@ func (o *Orchestrator) dropStalledPeers(ctx context.Context, w *Want, byOwner ma
 				continue
 			}
 			if _, bound := w.Paths[file.Filename]; bound {
+				continue
+			}
+			if succeeded[file.Filename] {
 				continue
 			}
 			if _, dead := w.Excluded[file.Filename]; dead {
@@ -1225,11 +1234,15 @@ func (o *Orchestrator) dropStalledPeers(ctx context.Context, w *Want, byOwner ma
 		// the stalled owner's remaining transfers are dead weight: a
 		// queued zombie could revive later over a tree purge already
 		// swept, so they and their partial data go now
+		enqueued := map[string]bool{}
+		for _, file := range w.Enqueued {
+			enqueued[file.Filename] = true
+		}
 		for _, transfer := range byOwner[owner] {
 			if _, bound := w.Paths[transfer.Filename]; bound {
 				continue
 			}
-			if slskd.TransferSucceeded(transfer.State) {
+			if slskd.TransferSucceeded(transfer.State) && enqueued[transfer.Filename] {
 				continue
 			}
 			o.abandonTransfer(ctx, w, owner, transfer)
@@ -2070,7 +2083,7 @@ func albumDirOf(path string) string {
 	}
 	dirs := parts[:len(parts)-1]
 	last := dirs[len(dirs)-1]
-	if isDiscMarker(last) {
+	if isAlbumDiscDir(last) {
 		if len(dirs) == 1 {
 			return ""
 		}
@@ -2084,10 +2097,126 @@ var pathSeparator = regexp.MustCompile(`[\\/]`)
 // isDiscMarker reports whether a directory component names a disc
 // subdirectory of a multi-disc release.
 func isDiscMarker(component string) bool {
-	return discMarkerRe.MatchString(strings.TrimSpace(component))
+	_, ok := parseDiscMarker(component)
+	return ok
 }
 
-var discMarkerRe = regexp.MustCompile(`(?i)^(cd|disc|disk|dvd|volume)s?-?\s*\d+$`)
+// isAlbumDiscDir also recognizes volume directories, which name a disc
+// subdirectory for album-directory purposes but do not identify a disc in
+// track numbering.
+func isAlbumDiscDir(component string) bool {
+	trimmed := strings.TrimSpace(component)
+	return isDiscMarker(trimmed) || volumeDirRe.MatchString(trimmed)
+}
+
+// pathDisc returns the nearest disc number from the parent directories of a
+// path, or 0 when no directory component names a disc.
+func pathDisc(path string) int {
+	parts := pathSeparator.Split(path, -1)
+	if len(parts) < 2 {
+		return 0
+	}
+	dirs := parts[:len(parts)-1]
+	for i := len(dirs) - 1; i >= 0; i-- {
+		component := strings.TrimSpace(dirs[i])
+		n, ok := parseDiscMarker(component)
+		if ok && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+var discPrefixRe = regexp.MustCompile(`(?i)^(cd|disc|disk|dvd)s?([\s._-]*)(.+)$`)
+var volumeDirRe = regexp.MustCompile(`(?i)^volumes?[\s._-]*\d+$`)
+var romanNumeralRe = regexp.MustCompile(`(?i)^M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$`)
+
+var discNumberWords = map[string]int{
+	"one":   1,
+	"two":   2,
+	"three": 3,
+	"four":  4,
+	"five":  5,
+	"six":   6,
+	"seven": 7,
+	"eight": 8,
+	"nine":  9,
+	"ten":   10,
+}
+
+// parseDiscMarker extracts a disc number from a directory component such as
+// "CD1", "CD I", "Disc One", "Disc 1 of 2", "DVD 2" or "CD-A".
+func parseDiscMarker(component string) (int, bool) {
+	match := discPrefixRe.FindStringSubmatch(strings.TrimSpace(component))
+	if match == nil {
+		return 0, false
+	}
+	separator := match[2]
+	rest := strings.ToLower(strings.TrimSpace(match[3]))
+	if separator == "" && (rest == "" || rest[0] < '0' || rest[0] > '9') {
+		return 0, false
+	}
+	if idx := strings.Index(rest, " of "); idx >= 0 {
+		total := strings.TrimSpace(rest[idx+4:])
+		if !allDigits(total) {
+			return 0, false
+		}
+		rest = strings.TrimSpace(rest[:idx])
+	}
+	if rest == "" {
+		return 0, false
+	}
+	if allDigits(rest) {
+		n := 0
+		for _, r := range rest {
+			n = n*10 + int(r-'0')
+		}
+		if n > 0 {
+			return n, true
+		}
+		return 0, false
+	}
+	if n, ok := discNumberWords[rest]; ok {
+		return n, true
+	}
+	if n := parseRomanNumeral(rest); n > 0 && n <= 20 {
+		return n, true
+	}
+	if len(rest) == 1 && rest[0] >= 'a' && rest[0] <= 'd' {
+		return int(rest[0]-'a') + 1, true
+	}
+	return 0, false
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRomanNumeral(s string) int {
+	upper := strings.ToUpper(s)
+	if upper == "" || !romanNumeralRe.MatchString(upper) {
+		return 0
+	}
+	values := map[byte]int{'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
+	total := 0
+	for i := 0; i < len(upper); i++ {
+		value := values[upper[i]]
+		if i+1 < len(upper) && values[upper[i+1]] > value {
+			total -= value
+			continue
+		}
+		total += value
+	}
+	return total
+}
 
 // editionSignature reduces a title or directory to a stable signature over
 // the explicit variant markers it contains: live, remaster(ed), deluxe,
@@ -2164,6 +2293,7 @@ type sourceCandidate struct {
 	file  slskd.File
 	title string
 	track int
+	disc  int
 	norm  string
 	slot  int
 	sim   float64
@@ -2172,11 +2302,15 @@ type sourceCandidate struct {
 func analyzeSources(files []slskd.File) []sourceCandidate {
 	cands := make([]sourceCandidate, 0, len(files))
 	for _, file := range files {
-		title, track := match.ParseFilename(file.Filename)
+		title, track, disc := match.ParseFilenameDisc(file.Filename)
+		if disc == 0 {
+			disc = pathDisc(file.Filename)
+		}
 		cands = append(cands, sourceCandidate{
 			file:  file,
 			title: title,
 			track: track,
+			disc:  disc,
 			norm:  match.Normalize(title),
 			slot:  -1,
 		})
@@ -2184,19 +2318,188 @@ func analyzeSources(files []slskd.File) []sourceCandidate {
 	return cands
 }
 
+func copyBaseNorm(c sourceCandidate) string {
+	title := strings.TrimSpace(c.title)
+	if !strings.HasSuffix(strings.ToLower(title), "(copy)") {
+		return c.norm
+	}
+	return match.Normalize(strings.TrimSpace(title[:len(title)-len("(copy)")]))
+}
+
 func sameSource(a, b sourceCandidate) bool {
 	if a.norm == "" || b.norm == "" {
 		return false
 	}
-	sameTrack := a.track > 0 && a.track == b.track
+	sameDisc := a.disc == 0 || b.disc == 0 || a.disc == b.disc
+	sameTrack := a.track > 0 && a.track == b.track && sameDisc
 	sim := match.Similarity(a.title, b.title)
 	if sameTrack && sim >= 0.75 {
 		return true
 	}
-	if a.norm == b.norm && (a.track == 0 || b.track == 0 || sameTrack) {
+	baseA, baseB := copyBaseNorm(a), copyBaseNorm(b)
+	sameNorm := a.norm == b.norm || (baseA != "" && baseA == baseB)
+	if sameDisc && sameNorm && (a.track == 0 || b.track == 0 || sameTrack) {
 		return true
 	}
-	return sim >= 0.9 && (a.track == 0 || b.track == 0 || sameTrack)
+	return sameDisc && sim >= 0.9 && (a.track == 0 || b.track == 0 || sameTrack)
+}
+
+func rootHasPositiveDisc(root int, cands []sourceCandidate, find func(int) int) bool {
+	for i := range cands {
+		if cands[i].disc > 0 && find(i) == root {
+			return true
+		}
+	}
+	return false
+}
+
+func rootHasTracked(root int, cands []sourceCandidate, find func(int) int) bool {
+	for i := range cands {
+		if cands[i].track > 0 && find(i) == root {
+			return true
+		}
+	}
+	return false
+}
+
+func componentDisc(root int, cands []sourceCandidate, find func(int) int) int {
+	disc := 0
+	for i := range cands {
+		if find(i) != root || cands[i].disc <= 0 {
+			continue
+		}
+		if disc != 0 && cands[i].disc != disc {
+			return -1
+		}
+		disc = cands[i].disc
+	}
+	return disc
+}
+
+func compatWithDisc(z, p sourceCandidate, disc int, compat func(a, b sourceCandidate) bool) bool {
+	if disc > 0 {
+		z.disc = disc
+	}
+	return compat(z, p)
+}
+
+func compatibleComponentDiscs(a, b int, cands []sourceCandidate, find func(int) int) bool {
+	da := componentDisc(a, cands, find)
+	db := componentDisc(b, cands, find)
+	if da < 0 || db < 0 {
+		return false
+	}
+	return da == 0 || db == 0 || da == db
+}
+
+// attachDiscLocal unions compatible members of one bucket within each disc,
+// then attaches each disc-0 component to a positive-disc component only when
+// exactly one positive-disc component is compatible with it.
+func attachDiscLocal(idxs []int, cands []sourceCandidate, compat func(a, b sourceCandidate) bool, find func(int) int, union func(a, b int)) {
+	if len(idxs) == 0 {
+		return
+	}
+	byDisc := map[int][]int{}
+	for _, idx := range idxs {
+		disc := cands[idx].disc
+		byDisc[disc] = append(byDisc[disc], idx)
+	}
+	for _, members := range byDisc {
+		for i := 0; i < len(members); i++ {
+			for j := i + 1; j < len(members); j++ {
+				if compat(cands[members[i]], cands[members[j]]) {
+					union(members[i], members[j])
+				}
+			}
+		}
+	}
+	zero := byDisc[0]
+	if len(zero) == 0 {
+		return
+	}
+	positiveRoots := map[int][]int{}
+	for disc, members := range byDisc {
+		if disc <= 0 {
+			continue
+		}
+		for _, idx := range members {
+			root := find(idx)
+			positiveRoots[root] = append(positiveRoots[root], idx)
+		}
+	}
+	if len(positiveRoots) == 0 {
+		return
+	}
+	zeroGroups := map[int][]int{}
+	for _, idx := range zero {
+		root := find(idx)
+		zeroGroups[root] = append(zeroGroups[root], idx)
+	}
+	for root, members := range zeroGroups {
+		if _, attached := positiveRoots[root]; attached {
+			continue
+		}
+		if rootHasPositiveDisc(root, cands, find) {
+			continue
+		}
+		compatRoots := map[int]int{}
+		for _, z := range members {
+			for proot, pmembers := range positiveRoots {
+				if !compatibleComponentDiscs(root, proot, cands, find) {
+					continue
+				}
+				for _, p := range pmembers {
+					if compat(cands[z], cands[p]) {
+						compatRoots[proot] = p
+						break
+					}
+				}
+			}
+		}
+		if len(compatRoots) != 1 {
+			continue
+		}
+		for _, p := range compatRoots {
+			union(members[0], p)
+		}
+	}
+}
+
+func trigramCounts(s string) map[string]int {
+	out := map[string]int{}
+	runes := []rune(" " + s + " ")
+	if len(runes) < 3 {
+		return out
+	}
+	for i := 0; i+3 <= len(runes); i++ {
+		out[string(runes[i:i+3])]++
+	}
+	return out
+}
+
+func trigramDice(a, b string) float64 {
+	if a == b {
+		return 1
+	}
+	ca, cb := trigramCounts(a), trigramCounts(b)
+	totalA, totalB, shared := 0, 0, 0
+	for gram, n := range ca {
+		totalA += n
+		if m := cb[gram]; m > 0 {
+			if n < m {
+				shared += n
+			} else {
+				shared += m
+			}
+		}
+	}
+	for _, n := range cb {
+		totalB += n
+	}
+	if totalA+totalB == 0 {
+		return 0
+	}
+	return 2 * float64(shared) / float64(totalA+totalB)
 }
 
 func dedupeSources(cands []sourceCandidate) []sourceCandidate {
@@ -2211,17 +2514,135 @@ func dedupeSources(cands []sourceCandidate) []sourceCandidate {
 		}
 		return parent[x]
 	}
-	for i := 0; i < len(cands); i++ {
-		for j := i + 1; j < len(cands); j++ {
-			if !sameSource(cands[i], cands[j]) {
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[ra] = rb
+		}
+	}
+
+	normBuckets := map[string][]int{}
+	for i, c := range cands {
+		if c.norm == "" {
+			continue
+		}
+		normBuckets[c.norm] = append(normBuckets[c.norm], i)
+	}
+	for _, idxs := range normBuckets {
+		trackZero := []int{}
+		byTrack := map[int][]int{}
+		for _, idx := range idxs {
+			if cands[idx].track == 0 {
+				trackZero = append(trackZero, idx)
 				continue
 			}
-			ri, rj := find(i), find(j)
-			if ri != rj {
-				parent[ri] = rj
+			byTrack[cands[idx].track] = append(byTrack[cands[idx].track], idx)
+		}
+		attachDiscLocal(trackZero, cands, sameSource, find, union)
+		positiveRoots := map[int]bool{}
+		for _, members := range byTrack {
+			attachDiscLocal(members, cands, sameSource, find, union)
+			for _, idx := range members {
+				positiveRoots[find(idx)] = true
+			}
+		}
+		for _, z := range trackZero {
+			if positiveRoots[find(z)] {
+				continue
+			}
+			disc := componentDisc(find(z), cands, find)
+			if disc < 0 {
+				continue
+			}
+			compatRoots := map[int]int{}
+			for _, members := range byTrack {
+				for _, idx := range members {
+					if !compatibleComponentDiscs(find(z), find(idx), cands, find) {
+						continue
+					}
+					if compatWithDisc(cands[z], cands[idx], disc, sameSource) {
+						compatRoots[find(idx)] = idx
+					}
+				}
+			}
+			if len(compatRoots) == 1 {
+				for _, idx := range compatRoots {
+					union(z, idx)
+				}
 			}
 		}
 	}
+
+	trackBuckets := map[int][]int{}
+	for i, c := range cands {
+		if c.track > 0 {
+			trackBuckets[c.track] = append(trackBuckets[c.track], i)
+		}
+	}
+	for _, idxs := range trackBuckets {
+		attachDiscLocal(idxs, cands, sameSource, find, union)
+	}
+
+	trackless := []int{}
+	tracked := []int{}
+	for i, c := range cands {
+		if c.track > 0 {
+			tracked = append(tracked, i)
+			continue
+		}
+		if c.norm != "" {
+			trackless = append(trackless, i)
+		}
+	}
+	tracklessCompat := func(a, b sourceCandidate) bool {
+		if sameSource(a, b) {
+			return true
+		}
+		if a.norm == "" || b.norm == "" {
+			return false
+		}
+		return trigramDice(a.norm, b.norm) >= 0.9
+	}
+	attachDiscLocal(trackless, cands, tracklessCompat, find, union)
+	tracklessTrackedCompat := func(a, b sourceCandidate) bool {
+		if sameSource(a, b) {
+			return true
+		}
+		if a.disc != 0 && b.disc != 0 && a.disc != b.disc {
+			return false
+		}
+		if a.track > 0 && b.track > 0 {
+			return false
+		}
+		if a.norm == "" || b.norm == "" {
+			return false
+		}
+		return trigramDice(a.norm, b.norm) >= 0.9
+	}
+	for _, z := range trackless {
+		if rootHasTracked(find(z), cands, find) {
+			continue
+		}
+		disc := componentDisc(find(z), cands, find)
+		if disc < 0 {
+			continue
+		}
+		compatRoots := map[int]int{}
+		for _, idx := range tracked {
+			if !compatibleComponentDiscs(find(z), find(idx), cands, find) {
+				continue
+			}
+			if compatWithDisc(cands[z], cands[idx], disc, tracklessTrackedCompat) {
+				compatRoots[find(idx)] = idx
+			}
+		}
+		if len(compatRoots) == 1 {
+			for _, idx := range compatRoots {
+				union(z, idx)
+			}
+		}
+	}
+
 	groups := map[int][]sourceCandidate{}
 	for i, c := range cands {
 		root := find(i)
@@ -2235,6 +2656,9 @@ func dedupeSources(cands []sourceCandidate) []sourceCandidate {
 		}
 		if (a.track > 0) != (b.track > 0) {
 			return a.track > 0
+		}
+		if (a.disc > 0) != (b.disc > 0) {
+			return a.disc > 0
 		}
 		if a.file.Size != b.file.Size {
 			return a.file.Size > b.file.Size
@@ -2257,8 +2681,82 @@ func dedupeSources(cands []sourceCandidate) []sourceCandidate {
 	return reps
 }
 
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func discTrackOffsets(cands []sourceCandidate, titleCount int) (map[int]int, bool) {
+	maxTrack := map[int]int{}
+	for _, c := range cands {
+		if c.disc <= 0 || c.track <= 0 {
+			continue
+		}
+		if c.track > maxTrack[c.disc] {
+			maxTrack[c.disc] = c.track
+		}
+	}
+	if len(maxTrack) == 0 {
+		return nil, false
+	}
+	discs := make([]int, 0, len(maxTrack))
+	for disc := range maxTrack {
+		discs = append(discs, disc)
+	}
+	sort.Ints(discs)
+	for i := 1; i < len(discs); i++ {
+		if discs[i] != discs[i-1]+1 {
+			return nil, false
+		}
+	}
+	if discs[0] > 1 {
+		// the missing discs could sit before or after the observed
+		// ones, so their flattened positions are unknown
+		return nil, false
+	}
+	sum := 0
+	for _, disc := range discs {
+		sum += maxTrack[disc]
+	}
+	if sum != titleCount {
+		return nil, false
+	}
+	offset := 0
+	offsets := make(map[int]int, len(discs))
+	for _, disc := range discs {
+		offsets[disc] = offset
+		offset += maxTrack[disc]
+	}
+	return offsets, true
+}
+
+func flattenedTrack(c sourceCandidate, offsets map[int]int, known bool) (int, bool) {
+	if c.track <= 0 {
+		return 0, false
+	}
+	if !known {
+		if c.disc <= 1 {
+			return c.track, true
+		}
+		return 0, false
+	}
+	if c.disc <= 1 {
+		return c.track, true
+	}
+	offset, ok := offsets[c.disc]
+	if !ok {
+		return 0, false
+	}
+	return offset + c.track, true
+}
+
 func assignTracks(files []slskd.File, titles []string) ([]sourceCandidate, float64) {
-	reps := dedupeSources(analyzeSources(files))
+	cands := analyzeSources(files)
+	reps := dedupeSources(cands)
 	if len(titles) == 0 {
 		sort.Slice(reps, func(i, j int) bool {
 			return reps[i].file.Filename < reps[j].file.Filename
@@ -2268,6 +2766,7 @@ func assignTracks(files []slskd.File, titles []string) ([]sourceCandidate, float
 		}
 		return reps, 1.0
 	}
+	offsets, offsetsKnown := discTrackOffsets(cands, len(titles))
 	type pair struct {
 		rep   int
 		title int
@@ -2276,10 +2775,14 @@ func assignTracks(files []slskd.File, titles []string) ([]sourceCandidate, float
 	}
 	pairs := []pair{}
 	for i, rep := range reps {
+		flat, hasFlat := flattenedTrack(rep, offsets, offsetsKnown)
 		for ti, title := range titles {
 			sim := match.Similarity(rep.title, title)
-			trackMatch := rep.track > 0 && rep.track == ti+1
-			if sim < match.FileTitleSim && !trackMatch {
+			trackMatch := hasFlat && flat == ti+1
+			crossScript := !match.ComparableTitles(rep.title, title) && hasLetter(rep.title) && hasLetter(title)
+			allowed := sim >= match.FileTitleSim ||
+				(trackMatch && rep.norm != "" && (crossScript || sim >= match.PairTitleSim))
+			if !allowed {
 				continue
 			}
 			score := sim

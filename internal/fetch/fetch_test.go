@@ -2417,6 +2417,69 @@ func TestStallDropCancelsQueuedTransfers(t *testing.T) {
 	}
 }
 
+func TestStallDropKeepsSucceededUnboundFile(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("vault", "orbit")
+	orchestrator, _ := harness(t, slskdFake, katydFake, func(c *fetch.Config) { c.StallAfter = time.Nanosecond })
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	search := slskdFake.searches[want.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{
+		{Username: "peer", HasFreeUploadSlot: true, Files: []slskd.File{
+			{Filename: `dir\SAETIA\01 - vault.flac`, Size: 9},
+			{Filename: `dir\SAETIA\02 - orbit.flac`, Size: 19},
+		}},
+	}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	if want.Peer != "peer" {
+		t.Fatalf("setup: first pick = %q, want peer", want.Peer)
+	}
+	doneFile := `dir\SAETIA\01 - vault.flac`
+	stalledFile := `dir\SAETIA\02 - orbit.flac`
+	slskdFake.downloads = []slskd.UserResponse{{Username: "peer", Directories: []slskd.DirectoryResponse{{Files: []slskd.Transfer{
+		{ID: "t1", Filename: doneFile, Size: 9, State: "Completed, Succeeded", BytesTransferred: 9},
+		{ID: "t2", Filename: stalledFile, Size: 19, State: "Queued, Remotely"},
+	}}}}}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	if want.State != fetch.StateSearching {
+		t.Fatalf("state = %q, want searching after stall drop", want.State)
+	}
+	if want.Excluded[stalledFile] != "peer" {
+		t.Fatalf("queued file should be excluded: %v", want.Excluded)
+	}
+	if _, excluded := want.Excluded[doneFile]; excluded {
+		t.Fatalf("succeeded unbound file must not be excluded: %v", want.Excluded)
+	}
+	enqueued := false
+	for _, file := range want.Enqueued {
+		if file.Filename == doneFile {
+			enqueued = true
+		}
+	}
+	if !enqueued {
+		t.Fatalf("succeeded unbound file should remain enqueued: %+v", want.Enqueued)
+	}
+	abandoned := map[string]bool{}
+	for _, file := range want.Abandoned {
+		abandoned[file.Filename] = true
+	}
+	if !abandoned[stalledFile] {
+		t.Fatalf("queued file should be abandoned: %+v", want.Abandoned)
+	}
+	if abandoned[doneFile] {
+		t.Fatalf("succeeded unbound file must not be abandoned: %+v", want.Abandoned)
+	}
+	for _, r := range slskdFake.removed {
+		if r.id == "t1" {
+			t.Fatalf("succeeded transfer must not be retired: %+v", slskdFake.removed)
+		}
+	}
+}
+
 func TestServerDownHoldsPeers(t *testing.T) {
 	slskdFake := newFakeSlskd()
 	katydFake := autoTitlesResolver("vault")
@@ -3321,6 +3384,96 @@ func TestNoTitleDedupesCopies(t *testing.T) {
 		if strings.ToLower(filepath.Ext(file.Filename)) != ".flac" {
 			t.Fatalf("enqueued lossy file %q, want flac", file.Filename)
 		}
+	}
+}
+
+func TestTrackNumberAloneDoesNotMatchUnrelatedTitle(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("Alpha", "Beta")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "someartist", Album: "somealbum", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username: "peer",
+		Files: []slskd.File{
+			{Filename: `Album\01 - Completely Different.flac`, Size: 100},
+			{Filename: `Album\02 - Nothing Alike.flac`, Size: 101},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateFailed {
+		t.Fatalf("state = %q (%s), want failed", found.State, found.Error)
+	}
+	if len(slskdFake.enqueuedSeq) != 0 {
+		t.Fatalf("nothing should be enqueued: %+v", slskdFake.enqueuedSeq)
+	}
+}
+
+func TestCrossScriptTrackNumberStillMatches(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("日本語", "別の曲")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "someartist", Album: "somealbum", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username: "peer",
+		Files: []slskd.File{
+			{Filename: `Album\01 - Romaji.flac`, Size: 100},
+			{Filename: `Album\02 - Other.flac`, Size: 101},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading || len(found.Enqueued) != 2 {
+		t.Fatalf("state = %q enqueued = %d (%s), want downloading with 2 files", found.State, len(found.Enqueued), found.Error)
+	}
+}
+
+func TestDistinctSameTitleTracksNotDeduped(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("Intro", "Intro")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "someartist", Album: "somealbum", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username: "peer",
+		Files: []slskd.File{
+			{Filename: `Album\01 - Intro.flac`, Size: 100},
+			{Filename: `Album\02 - Intro.flac`, Size: 101},
+			{Filename: `Album\Intro.flac`, Size: 102},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state = %q (%s), want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 2 || len(slskdFake.enqueued["peer"]) != 2 {
+		t.Fatalf("enqueued want=%d peer=%d, want exactly 2", len(found.Enqueued), len(slskdFake.enqueued["peer"]))
+	}
+	slots := map[int]bool{}
+	for _, file := range found.Enqueued {
+		slot, ok := found.Slots[file.Filename]
+		if !ok {
+			t.Fatalf("no slot for %s", file.Filename)
+		}
+		if slots[slot] {
+			t.Fatalf("duplicate slot %d", slot)
+		}
+		slots[slot] = true
+	}
+	if len(slots) != 2 {
+		t.Fatalf("slots = %v, want two unique slots", slots)
 	}
 }
 
