@@ -163,12 +163,13 @@ func (m *Manager) Import(ctx context.Context, req Request) (*Result, error) {
 		return m.importByMBID(ctx, req, files, evidence)
 	}
 
-	releases, err := m.mb.SearchReleases(ctx, mb.BuildQuery(evidence.Artist, evidence.Album))
+	strictQuery := mb.BuildQuery(evidence.Artist, evidence.Album)
+	releases, err := m.mb.SearchReleases(ctx, strictQuery)
 	if err != nil {
 		return nil, err
 	}
 	ranked := match.Rank(evidence, releases)
-	if len(ranked) == 0 {
+	if len(ranked) == 0 && evidence.Artist != "" && evidence.Album != "" {
 		// a strict artist+release query can miss on spelling or
 		// punctuation; retry by album title and let Rank weigh the
 		// artist evidence
@@ -263,6 +264,13 @@ func (m *Manager) Decide(ctx context.Context, token string, in DecideInput) (*Re
 		m.record(p.request.Request, Result{Status: statusSkipped})
 		return &Result{Status: statusSkipped}, nil
 	}
+	savedPick := p.pick
+	savedOverrides := cloneOverrides(p.overrides)
+	restore := func() {
+		p.pick = savedPick
+		p.overrides = savedOverrides
+	}
+
 	if in.Pick != 0 {
 		if in.Pick < 1 || in.Pick > len(p.candidates) {
 			return nil, fmt.Errorf("pick %d out of range 1..%d", in.Pick, len(p.candidates))
@@ -276,6 +284,7 @@ func (m *Manager) Decide(ctx context.Context, token string, in DecideInput) (*Re
 
 	if in.RemapFile != 0 {
 		if in.RemapTrack == 0 {
+			restore()
 			return nil, errors.New("remap needs a file index and a track index")
 		}
 		if p.overrides == nil {
@@ -292,12 +301,14 @@ func (m *Manager) Decide(ctx context.Context, token string, in DecideInput) (*Re
 
 	release, err := m.mb.LookupRelease(ctx, p.candidates[p.pick-1].ReleaseID)
 	if err != nil {
+		restore()
 		return nil, err
 	}
 
 	ordered := orderFiles(p.files)
 	pairing, unpaired, err := pairFiles(ordered, release, p.overrides)
 	if err != nil {
+		restore()
 		return nil, err
 	}
 
@@ -307,6 +318,7 @@ func (m *Manager) Decide(ctx context.Context, token string, in DecideInput) (*Re
 
 	albumID, notes, err := m.publish(p.request, release, p.files, p.overrides, in.Accept)
 	if err != nil {
+		restore()
 		return nil, err
 	}
 	delete(m.decisions, token)
@@ -416,7 +428,8 @@ func (m *Manager) Resolve(ctx context.Context, artist, album string, year int, m
 		return m.resolveGroup(ctx, evidence, groupID, limit)
 	}
 
-	groups, err := m.mb.SearchReleaseGroups(ctx, mb.BuildGroupQuery(artist, album))
+	groupQuery := mb.BuildGroupQuery(artist, album)
+	groups, err := m.mb.SearchReleaseGroups(ctx, groupQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -425,16 +438,19 @@ func (m *Manager) Resolve(ctx context.Context, artist, album string, year int, m
 		hits = append(hits, groupToSearch(group))
 	}
 	ranked := match.Rank(evidence, hits)
-	if len(ranked) == 0 {
-		groups, err = m.mb.SearchReleaseGroups(ctx, mb.BuildGroupAlbumQuery(album))
-		if err != nil {
-			return nil, err
+	if len(ranked) == 0 && album != "" {
+		albumQuery := mb.BuildGroupAlbumQuery(album)
+		if albumQuery != groupQuery {
+			groups, err = m.mb.SearchReleaseGroups(ctx, albumQuery)
+			if err != nil {
+				return nil, err
+			}
+			hits = make([]mb.SearchRelease, 0, len(groups))
+			for _, group := range groups {
+				hits = append(hits, groupToSearch(group))
+			}
+			ranked = match.Rank(evidence, hits)
 		}
-		hits = make([]mb.SearchRelease, 0, len(groups))
-		for _, group := range groups {
-			hits = append(hits, groupToSearch(group))
-		}
-		ranked = match.Rank(evidence, hits)
 	}
 	if len(ranked) > limit {
 		ranked = ranked[:limit]
@@ -1082,6 +1098,17 @@ func orderFiles(files []sourceFile) []sourceFile {
 		return ordered[i].base < ordered[j].base
 	})
 	return ordered
+}
+
+func cloneOverrides(overrides map[int]int) map[int]int {
+	if overrides == nil {
+		return nil
+	}
+	out := make(map[int]int, len(overrides))
+	for fileIndex, trackIndex := range overrides {
+		out[fileIndex] = trackIndex
+	}
+	return out
 }
 
 // pairFiles assigns files to release tracks. Overrides (1-based file

@@ -1304,22 +1304,108 @@ func TestDecideKeepsPendingOnLookupFailure(t *testing.T) {
 	manager.decisions[token] = &pending{
 		request:    Request{},
 		candidates: []match.Candidate{{Number: 1, ReleaseID: "rel-fail"}},
+		pick:       1,
+		overrides:  map[int]int{2: 2},
 	}
 
 	ctx := context.Background()
-	_, err := manager.Decide(ctx, token, DecideInput{Pick: 1})
+	_, err := manager.Decide(ctx, token, DecideInput{RemapFile: 1, RemapTrack: 1})
 	if err == nil {
 		t.Fatalf("decide: got nil error, want lookup failure")
 	}
 	if errors.Is(err, ErrNoDecision) {
 		t.Errorf("decide lookup failure: got ErrNoDecision: %v", err)
 	}
-	_, err = manager.Decide(ctx, token, DecideInput{Pick: 1})
+	got := manager.decisions[token].overrides
+	if len(got) != 1 || got[2] != 2 {
+		t.Errorf("overrides after failed lookup: got %v, want map[2:2]", got)
+	}
+	_, err = manager.Decide(ctx, token, DecideInput{RemapFile: 1, RemapTrack: 1})
 	if err == nil {
 		t.Fatalf("second decide: got nil error, want lookup failure")
 	}
 	if errors.Is(err, ErrNoDecision) {
 		t.Errorf("second decide lost pending decision: %v", err)
+	}
+	got = manager.decisions[token].overrides
+	if len(got) != 1 || got[2] != 2 {
+		t.Errorf("overrides after second failed lookup: got %v, want map[2:2]", got)
+	}
+}
+
+func TestDecidePickLookupFailureRestoresPickAndOverrides(t *testing.T) {
+	server := mbtest.Custom(t, func(r *http.Request) (string, int) {
+		return `{"error": "unavailable"}`, http.StatusInternalServerError
+	})
+	mbBase = server.URL
+	manager := newManager(t, t.TempDir())
+	token := "pending-pick-token"
+	manager.decisions[token] = &pending{
+		candidates: []match.Candidate{
+			{Number: 1, ReleaseID: "rel-fail-1"},
+			{Number: 2, ReleaseID: "rel-fail-2"},
+		},
+		pick:      1,
+		overrides: map[int]int{2: 2},
+	}
+
+	_, err := manager.Decide(context.Background(), token, DecideInput{Pick: 2})
+	if err == nil {
+		t.Fatalf("decide: got nil error, want lookup failure")
+	}
+	got := manager.decisions[token]
+	if got.pick != 1 {
+		t.Errorf("pick after failed lookup: got %d, want 1", got.pick)
+	}
+	if len(got.overrides) != 1 || got.overrides[2] != 2 {
+		t.Errorf("overrides after failed lookup: got %v, want map[2:2]", got.overrides)
+	}
+}
+
+func TestDecideInvalidRemapKeepsOverrides(t *testing.T) {
+	startMB(t, autoFixture())
+	manager := newManager(t, t.TempDir())
+	token := "remap-token"
+	manager.decisions[token] = &pending{
+		candidates: []match.Candidate{{Number: 1, ReleaseID: "rel-1"}},
+		files: []sourceFile{
+			{base: "01 - First Song.flac", tags: tags.Tags{Title: "First Song", TrackNumber: 1, DiscNumber: 1}},
+			{base: "02 - Second Song.flac", tags: tags.Tags{Title: "Second Song", TrackNumber: 2, DiscNumber: 1}},
+		},
+		pick:      1,
+		overrides: map[int]int{2: 2},
+	}
+
+	_, err := manager.Decide(context.Background(), token, DecideInput{RemapFile: 99, RemapTrack: 1})
+	if err == nil {
+		t.Fatalf("decide with out-of-range remap: got nil error, want failure")
+	}
+	got := manager.decisions[token].overrides
+	if len(got) != 1 || got[2] != 2 {
+		t.Errorf("overrides after failed remap: got %v, want map[2:2]", got)
+	}
+}
+
+func TestImportArtistOnlySkipsFallbackQuery(t *testing.T) {
+	requests := 0
+	server := mbtest.Custom(t, func(r *http.Request) (string, int) {
+		requests++
+		if r.URL.Path == "/ws/2/release" {
+			return searchBody(), http.StatusOK
+		}
+		return `{"error": "no fixture"}`, http.StatusNotFound
+	})
+	mbBase = server.URL
+	src := t.TempDir()
+	testaudio.MakeTracked(t, src, "01 - First Song.flac", "First Song", "Test Artist", "", 1, 1, 2001)
+	manager := newManager(t, t.TempDir())
+
+	_, err := manager.Import(context.Background(), Request{Dir: src})
+	if err == nil || !strings.Contains(err.Error(), "no musicbrainz candidates") {
+		t.Fatalf("import: got %v, want no musicbrainz candidates", err)
+	}
+	if requests != 1 {
+		t.Errorf("requests: got %d, want 1", requests)
 	}
 }
 
