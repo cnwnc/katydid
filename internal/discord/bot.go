@@ -245,7 +245,7 @@ func (b *Bot) onComponent(s *discordgo.Session, i *discordgo.InteractionCreate) 
 		defer b.endInflight(componentMessageID(i))
 		b.onPick(s, i, act.value)
 	case actionRetry:
-		if !b.beginClick(componentMessageID(i)) {
+		if !b.beginRetry(componentMessageID(i)) {
 			b.updateMessage(s, i, "Already handled.", nil)
 			return
 		}
@@ -325,10 +325,22 @@ func (b *Bot) onPick(s *discordgo.Session, i *discordgo.InteractionCreate, relea
 
 // onRetry re-queues a failed want from its retry button.
 func (b *Bot) onRetry(s *discordgo.Session, i *discordgo.InteractionCreate, wantID string) {
+	if err := b.deferUpdate(s, i); err != nil {
+		b.log.Printf("retry defer %s: %v", wantID, err)
+		return
+	}
+	if b.retryHandled(wantID) {
+		if err := b.updateWebhook(s, i.Interaction.Token, componentMessageID(i), "Already handled."); err != nil {
+			b.log.Note("retry:"+wantID, "retry handled edit: %v", err)
+		}
+		return
+	}
 	w, err := b.fetchd.Want(wantID)
 	if err != nil {
 		b.log.Printf("retry want %s: %v", wantID, err)
-		b.updateMessage(s, i, "This want is no longer available. Run /addalbum again.", nil)
+		if err := b.updateWebhook(s, i.Interaction.Token, componentMessageID(i), "This want is no longer available. Run /addalbum again."); err != nil {
+			b.log.Note("retry:"+wantID, "retry want edit: %v", err)
+		}
 		return
 	}
 	add := AddWant{
@@ -346,11 +358,17 @@ func (b *Bot) onRetry(s *discordgo.Session, i *discordgo.InteractionCreate, want
 	want, err := b.fetchd.Add(add)
 	if err != nil {
 		b.log.Printf("retry add %s: %v", w.Label(), err)
-		b.updateMessage(s, i, "Could not queue "+w.Label()+". Try again.", retryComponents(customRetry+wantID))
+		if err := b.updateWebhookComponents(s, i.Interaction.Token, componentMessageID(i),
+			"Could not queue "+w.Label()+". Try again.", retryComponents(customRetry+wantID)); err != nil {
+			b.log.Note("retry:"+wantID, "retry add edit %s: %v", w.Label(), err)
+		}
 		return
 	}
+	b.markRetryHandled(wantID)
 	b.consume(componentMessageID(i))
-	b.updateMessage(s, i, statusLine(want), nil)
+	if err := b.updateWebhook(s, i.Interaction.Token, componentMessageID(i), statusLine(want)); err != nil {
+		b.log.Note("retry:"+wantID, "retry success edit: %v", err)
+	}
 	b.startPoll(s, i.Interaction.Token, want)
 }
 
@@ -536,6 +554,32 @@ func (b *Bot) beginClick(messageID string) bool {
 	return true
 }
 
+// beginRetry reports whether a retry is free to handle and marks it in
+// flight. It ignores the processed state so a retry button stays usable.
+func (b *Bot) beginRetry(messageID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.inflight[messageID] {
+		return false
+	}
+	capMap(b.inflight, mapCap)
+	b.inflight[messageID] = true
+	return true
+}
+
+func (b *Bot) retryHandled(wantID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.processed["retry:"+wantID]
+}
+
+func (b *Bot) markRetryHandled(wantID string) {
+	b.mu.Lock()
+	capMap(b.processed, mapCap)
+	b.processed["retry:"+wantID] = true
+	b.mu.Unlock()
+}
+
 func (b *Bot) endInflight(messageID string) {
 	b.mu.Lock()
 	delete(b.inflight, messageID)
@@ -554,6 +598,12 @@ func (b *Bot) deferRespond(s *discordgo.Session, i *discordgo.InteractionCreate,
 	return s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{Flags: ephemeralFlags(ephemeral)},
+	})
+}
+
+func (b *Bot) deferUpdate(s *discordgo.Session, i *discordgo.InteractionCreate) error {
+	return s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredMessageUpdate,
 	})
 }
 
@@ -578,7 +628,9 @@ func (b *Bot) updateMessage(s *discordgo.Session, i *discordgo.InteractionCreate
 
 // updateWebhook patches a webhook message (@original or a followup) by token.
 func (b *Bot) updateWebhook(s *discordgo.Session, token, messageID, text string) error {
-	return b.updateWebhookComponents(s, token, messageID, text, nil)
+	// an empty component list clears buttons left by an earlier message;
+	// nil would leave them in place
+	return b.updateWebhookComponents(s, token, messageID, text, []discordgo.MessageComponent{})
 }
 
 // updateWebhookComponents patches a webhook message and its components.
