@@ -169,6 +169,16 @@ func (m *Manager) Import(ctx context.Context, req Request) (*Result, error) {
 	}
 	ranked := match.Rank(evidence, releases)
 	if len(ranked) == 0 {
+		// a strict artist+release query can miss on spelling or
+		// punctuation; retry by album title and let Rank weigh the
+		// artist evidence
+		releases, err = m.mb.SearchReleases(ctx, mb.BuildAlbumQuery(evidence.Album))
+		if err != nil {
+			return nil, err
+		}
+		ranked = match.Rank(evidence, releases)
+	}
+	if len(ranked) == 0 {
 		return nil, fmt.Errorf("no musicbrainz candidates for %s - %s", evidence.Artist, evidence.Album)
 	}
 
@@ -282,7 +292,6 @@ func (m *Manager) Decide(ctx context.Context, token string, in DecideInput) (*Re
 
 	release, err := m.mb.LookupRelease(ctx, p.candidates[p.pick-1].ReleaseID)
 	if err != nil {
-		delete(m.decisions, token)
 		return nil, err
 	}
 
@@ -298,7 +307,6 @@ func (m *Manager) Decide(ctx context.Context, token string, in DecideInput) (*Re
 
 	albumID, notes, err := m.publish(p.request, release, p.files, p.overrides, in.Accept)
 	if err != nil {
-		delete(m.decisions, token)
 		return nil, err
 	}
 	delete(m.decisions, token)
@@ -417,6 +425,17 @@ func (m *Manager) Resolve(ctx context.Context, artist, album string, year int, m
 		hits = append(hits, groupToSearch(group))
 	}
 	ranked := match.Rank(evidence, hits)
+	if len(ranked) == 0 {
+		groups, err = m.mb.SearchReleaseGroups(ctx, mb.BuildGroupAlbumQuery(album))
+		if err != nil {
+			return nil, err
+		}
+		hits = make([]mb.SearchRelease, 0, len(groups))
+		for _, group := range groups {
+			hits = append(hits, groupToSearch(group))
+		}
+		ranked = match.Rank(evidence, hits)
+	}
 	if len(ranked) > limit {
 		ranked = ranked[:limit]
 	}
@@ -699,7 +718,7 @@ func (m *Manager) publish(req Request, release *mb.Release, files []sourceFile, 
 		if match.Similarity(oldTitle, releaseTrack.Title) < 1.0 {
 			titleChanges = append(titleChanges, fmt.Sprintf("title: %s -> %s", oldTitle, releaseTrack.Title))
 		}
-		tracks = append(tracks, trackFromRelease(file, releaseTrack, mediumOf[trackIndex-1]))
+		tracks = append(tracks, trackFromRelease(file, releaseTrack, mediumAt(mediumOf, trackIndex-1)))
 	}
 	if len(unpaired) > 0 {
 		names := []string{}
@@ -837,6 +856,9 @@ func applyTagsAndNames(stage string, sc *sidecar.Album, pol policy.Policy, stage
 	}
 
 	used := map[string]bool{}
+	for _, file := range staged {
+		used[file.base] = true
+	}
 	files := make([]string, 0, len(sc.Tracks))
 	payloads := make([]map[string][]string, 0, len(sc.Tracks))
 
@@ -856,12 +878,11 @@ func applyTagsAndNames(stage string, sc *sidecar.Album, pol policy.Policy, stage
 		if err != nil {
 			return nil, fmt.Errorf("plan filename for %s: %w", track.File, err)
 		}
-		if used[planned] || planned == track.File {
+		if planned != track.File && used[planned] {
+			notes = append(notes, fmt.Sprintf("kept original name %s (planned name taken)", track.File))
 			planned = track.File
 		}
-		if used[planned] {
-			notes = append(notes, fmt.Sprintf("kept original name %s (planned name taken)", track.File))
-		} else if planned != track.File {
+		if planned != track.File {
 			if err := os.Rename(filepath.Join(stage, track.File), filepath.Join(stage, planned)); err != nil {
 				return nil, fmt.Errorf("rename %s to %s: %w", track.File, planned, err)
 			}
@@ -1033,9 +1054,14 @@ func copyFile(src, dest string) error {
 	if err != nil {
 		return fmt.Errorf("create %s: %w", dest, err)
 	}
-	defer out.Close()
 	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dest)
 		return fmt.Errorf("copy %s to %s: %w", src, dest, err)
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(dest)
+		return fmt.Errorf("close %s: %w", dest, err)
 	}
 	return nil
 }
@@ -1104,7 +1130,7 @@ func pairFiles(ordered []sourceFile, release *mb.Release, overrides map[int]int)
 		index := -1
 		if file.tags.DiscNumber != 0 && file.tags.TrackNumber != 0 {
 			for j, track := range tracks {
-				if !used[j] && mediumOf[j] == file.tags.DiscNumber && track.Position == file.tags.TrackNumber {
+				if !used[j] && mediumAt(mediumOf, j) == file.tags.DiscNumber && track.Position == file.tags.TrackNumber {
 					// numbers align even when a release in the
 					// group dropped a track, so a number match
 					// is only trusted when the title agrees or
@@ -1199,31 +1225,39 @@ func (m *Manager) Retag(albumID, policyName string) RetagResult {
 	}
 
 	discTotal := 0
+	perDisc := map[int]int{}
 	for _, track := range sc.Tracks {
 		if track.Disc > discTotal {
 			discTotal = track.Disc
 		}
+		perDisc[track.Disc]++
 	}
 
 	notes := []string{}
 	used := map[string]bool{}
+	for _, track := range sc.Tracks {
+		used[track.File] = true
+	}
 	files := make([]string, 0, len(sc.Tracks))
 	payloads := make([]map[string][]string, 0, len(sc.Tracks))
 	for i := range sc.Tracks {
 		track := &sc.Tracks[i]
-		payload := payloadForTrack(sc, track, pol, len(sc.Tracks), discTotal)
+		trackTotal := len(sc.Tracks)
+		if discTotal > 1 {
+			trackTotal = perDisc[track.Disc]
+		}
+		payload := payloadForTrack(sc, track, pol, trackTotal, discTotal)
 
 		planned, err := policy.PlanFilename(pol, track.Disc, track.Track, track.Title, filepath.Ext(track.File), discTotal)
 		if err != nil {
 			result.Error = fmt.Sprintf("plan filename for %s: %v", track.File, err)
 			return result
 		}
-		if used[planned] || planned == track.File {
+		if planned != track.File && used[planned] {
+			notes = append(notes, fmt.Sprintf("kept original name %s (planned name taken)", track.File))
 			planned = track.File
 		}
-		if used[planned] {
-			notes = append(notes, fmt.Sprintf("kept original name %s (planned name taken)", track.File))
-		} else if planned != track.File {
+		if planned != track.File {
 			if err := os.Rename(filepath.Join(stage, track.File), filepath.Join(stage, planned)); err != nil {
 				result.Error = fmt.Sprintf("rename %s: %v", track.File, err)
 				return result
@@ -1317,11 +1351,18 @@ func mediumPositions(release *mb.Release) []int {
 	copy(media, release.Media)
 	sort.Slice(media, func(i, j int) bool { return media[i].Position < media[j].Position })
 	for _, medium := range media {
-		for i := 0; i < medium.TrackCount && i < len(medium.Tracks); i++ {
+		for i := 0; i < len(medium.Tracks); i++ {
 			positions = append(positions, medium.Position)
 		}
 	}
 	return positions
+}
+
+func mediumAt(positions []int, index int) int {
+	if index < 0 || index >= len(positions) {
+		return 0
+	}
+	return positions[index]
 }
 
 func trackLength(track mb.ReleaseTrack, file sourceFile) float64 {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"doppel.moe/katydid/internal/library"
+	"doppel.moe/katydid/internal/match"
 	"doppel.moe/katydid/internal/mb"
 	"doppel.moe/katydid/internal/mb/mbtest"
 	"doppel.moe/katydid/internal/sidecar"
@@ -1275,5 +1276,97 @@ func TestImportAutoByPerfectTrackList(t *testing.T) {
 	}
 	if result.Status != statusImported {
 		t.Fatalf("status: got %q (%+v), want imported by perfect track list", result.Status, result)
+	}
+}
+
+func TestMediumPositionsMatchesFlattenedTracks(t *testing.T) {
+	release := mbtest.SyntheticRelease("rel-mp", "rg-mp", "Test Album", "Test Artist", "2001",
+		mb.ReleaseMedia{Position: 1, TrackCount: 0, Tracks: []mb.ReleaseTrack{
+			mbtest.Track(1, "First Song"), mbtest.Track(2, "Second Song"),
+		}})
+	positions := mediumPositions(&release)
+	flattened := release.FlattenedTracks()
+	if len(flattened) != 2 {
+		t.Fatalf("flattened tracks: got %d, want 2", len(flattened))
+	}
+	if len(positions) != len(flattened) {
+		t.Fatalf("medium positions: got %d, want %d (flattened tracks)", len(positions), len(flattened))
+	}
+}
+
+func TestDecideKeepsPendingOnLookupFailure(t *testing.T) {
+	server := mbtest.Custom(t, func(r *http.Request) (string, int) {
+		return `{"error": "unavailable"}`, http.StatusInternalServerError
+	})
+	mbBase = server.URL
+	manager := newManager(t, t.TempDir())
+	token := "pending-token"
+	manager.decisions[token] = &pending{
+		request:    Request{},
+		candidates: []match.Candidate{{Number: 1, ReleaseID: "rel-fail"}},
+	}
+
+	ctx := context.Background()
+	_, err := manager.Decide(ctx, token, DecideInput{Pick: 1})
+	if err == nil {
+		t.Fatalf("decide: got nil error, want lookup failure")
+	}
+	if errors.Is(err, ErrNoDecision) {
+		t.Errorf("decide lookup failure: got ErrNoDecision: %v", err)
+	}
+	_, err = manager.Decide(ctx, token, DecideInput{Pick: 1})
+	if err == nil {
+		t.Fatalf("second decide: got nil error, want lookup failure")
+	}
+	if errors.Is(err, ErrNoDecision) {
+		t.Errorf("second decide lost pending decision: %v", err)
+	}
+}
+
+func TestRetagUsesPerDiscTrackTotal(t *testing.T) {
+	manager := newManager(t, t.TempDir())
+	albumID := filepath.Join("Test Artist", "2001 - Test Album")
+	albumDir := filepath.Join(manager.index.Root(), albumID)
+	if err := os.MkdirAll(albumDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	tracks := []sidecar.Track{
+		{File: "d1t1.flac", Title: "First Song", Track: 1, Disc: 1},
+		{File: "d1t2.flac", Title: "Second Song", Track: 2, Disc: 1},
+		{File: "d2t1.flac", Title: "Third Song", Track: 1, Disc: 2},
+		{File: "d2t2.flac", Title: "Fourth Song", Track: 2, Disc: 2},
+	}
+	for _, track := range tracks {
+		testaudio.MakeTracked(t, albumDir, track.File, track.Title, "Test Artist", "Test Album", track.Track, track.Disc, 2001)
+	}
+	sc := &sidecar.Album{
+		Album:       "Test Album",
+		AlbumArtist: "Test Artist",
+		Year:        2001,
+		Tracks:      tracks,
+	}
+	if err := sidecar.Save(albumDir, sc); err != nil {
+		t.Fatalf("save sidecar: %v", err)
+	}
+
+	retag := manager.Retag(albumID, "")
+	if retag.Error != "" {
+		t.Fatalf("retag: %s", retag.Error)
+	}
+	retagged, err := sidecar.Load(albumDir)
+	if err != nil {
+		t.Fatalf("load sidecar: %v", err)
+	}
+	for _, track := range retagged.Tracks {
+		raw, err := taglib.ReadTags(filepath.Join(albumDir, track.File))
+		if err != nil {
+			t.Fatalf("read tags %s: %v", track.File, err)
+		}
+		if got := raw["TRACKTOTAL"]; len(got) != 1 || got[0] != "2" {
+			t.Errorf("file %s TRACKTOTAL: got %v, want [2]", track.File, got)
+		}
+		if got := track.Tags["TRACKTOTAL"]; len(got) != 1 || got[0] != "2" {
+			t.Errorf("sidecar %s TRACKTOTAL: got %v, want [2]", track.File, got)
+		}
 	}
 }
