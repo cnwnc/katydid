@@ -195,7 +195,7 @@ func scoreCandidate(ev Evidence, release mb.SearchRelease) Candidate {
 	titleSim := Similarity(ev.Album, release.Title)
 	artistSim := Similarity(ev.Artist, release.Artist())
 	trackCountSim := trackCountSimilarity(ev.TrackCount, release.TrackCount)
-	yearSim := yearSimilarity(ev.Year, yearOf(release.Date))
+	yearSim := yearSimilarity(ev.Year, YearOf(release.Date))
 
 	candidate := Candidate{
 		ReleaseID:     release.ID,
@@ -257,10 +257,6 @@ func yearSimilarity(a, b int) float64 {
 	}
 }
 
-func yearOf(date string) int {
-	return YearOf(date)
-}
-
 func YearOf(date string) int {
 	if len(date) < 4 {
 		return 0
@@ -274,8 +270,6 @@ func YearOf(date string) int {
 	}
 	return year
 }
-
-const coverageThreshold = 0.8
 
 func Coverage(titles []string, release *mb.Release) float64 {
 	if len(titles) == 0 || release == nil {
