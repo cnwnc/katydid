@@ -1181,6 +1181,9 @@ type RetagResult struct {
 }
 
 func (m *Manager) Retag(albumID, policyName string) RetagResult {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	root := m.index.Root()
 	result := RetagResult{AlbumID: albumID}
 
