@@ -310,12 +310,12 @@ func TestTitleFromFilename(t *testing.T) {
 		{"01 Notres Langues.flac", "Notres Langues"},
 		{"02. Second Song.flac", "Second Song"},
 		{"01 - First Song.flac", "First Song"},
-		// track number and artist prefix together; fetch-side semantics
-		// keep the artist segment behind the first " - "
-		{"01 - Artist - Song (Remix).flac", "Artist - Song (Remix)"},
+		// track number and artist prefix together; the artist segment behind
+		// the first " - " after the track prefix is removed
+		{"01 - Artist - Song (Remix).flac", "Song (Remix)"},
 		// normal titles pass through
 		{"Superdisc.flac", "Superdisc"},
-		{"01 - Artist - Song (Remix).mp3", "Artist - Song (Remix)"},
+		{"01 - Artist - Song (Remix).mp3", "Song (Remix)"},
 		// slash and backslash paths
 		{"01 - Artist/Song (Remix).flac", "Song (Remix)"},
 		{`01 - Artist\Song (Remix).flac`, "Song (Remix)"},
@@ -326,5 +326,62 @@ func TestTitleFromFilename(t *testing.T) {
 		if got := TitleFromFilename(tc.name); got != tc.want {
 			t.Errorf("TitleFromFilename(%q): got %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestParseFilenameTrackNumbers(t *testing.T) {
+	cases := []struct {
+		name      string
+		wantTitle string
+		wantTrack int
+	}{
+		{"01 - Song.flac", "Song", 1},
+		{"1-02 - Song.flac", "Song", 2},
+		{"02. Second Song.flac", "Second Song", 2},
+		{"Artist - Song.flac", "Song", 0},
+		{"1984.flac", "1984", 0},
+		{"Superdisc.flac", "Superdisc", 0},
+	}
+	for _, tc := range cases {
+		title, track := ParseFilename(tc.name)
+		if title != tc.wantTitle || track != tc.wantTrack {
+			t.Errorf("ParseFilename(%q): got (%q, %d), want (%q, %d)", tc.name, title, track, tc.wantTitle, tc.wantTrack)
+		}
+		if got := TrackNumber(tc.name); got != tc.wantTrack {
+			t.Errorf("TrackNumber(%q): got %d, want %d", tc.name, got, tc.wantTrack)
+		}
+	}
+}
+
+func TestSimilarityShortTokens(t *testing.T) {
+	if got := Similarity("it", "with"); got != 0 {
+		t.Errorf("Similarity(\"it\", \"with\"): got %f, want 0", got)
+	}
+	if got := Similarity("it", "it goes"); got < 0.7 {
+		t.Errorf("Similarity(\"it\", \"it goes\"): got %f, want at least 0.7", got)
+	}
+	if got := Similarity("up", "up!"); got != 1 {
+		t.Errorf("Similarity(\"up\", \"up!\"): got %f, want 1", got)
+	}
+}
+
+func TestNormalizeWidth(t *testing.T) {
+	if got := Similarity("Ｓｏｎｇ", "Song"); got != 1 {
+		t.Errorf("Similarity fullwidth: got %f, want 1", got)
+	}
+	if got := Normalize("Ｓｏｎｇ"); got != "song" {
+		t.Errorf("Normalize fullwidth: got %q, want song", got)
+	}
+}
+
+func TestCoverageOneToOne(t *testing.T) {
+	release := &mb.Release{Media: []mb.ReleaseMedia{
+		{Position: 1, Tracks: []mb.ReleaseTrack{{Position: 1, Title: "Intro"}, {Position: 2, Title: "Outro"}}},
+	}}
+	if got := Coverage([]string{"Intro", "Intro"}, release); got >= 1.0 {
+		t.Errorf("duplicate coverage: got %f, want less than 1", got)
+	}
+	if got := Coverage([]string{"Intro", "Outro"}, release); got != 1.0 {
+		t.Errorf("distinct coverage: got %f, want 1", got)
 	}
 }

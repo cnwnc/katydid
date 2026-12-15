@@ -289,36 +289,109 @@ func Coverage(titles []string, release *mb.Release) float64 {
 	if len(checked) > maxAutoTrackTitles {
 		checked = checked[:maxAutoTrackTitles]
 	}
+	used := make([]bool, len(trackTitles))
 	total := 0.0
 	for _, title := range checked {
 		best := 0.0
-		for _, trackTitle := range trackTitles {
+		bestIndex := -1
+		for i, trackTitle := range trackTitles {
+			if used[i] {
+				continue
+			}
 			if sim := Similarity(title, trackTitle); sim > best {
 				best = sim
+				bestIndex = i
 			}
+		}
+		if bestIndex >= 0 {
+			used[bestIndex] = true
 		}
 		total += best
 	}
 	return total / float64(len(checked))
 }
 
-// TitleFromFilename extracts a comparable title from a soulseek-style
-// filename or path: the basename, extension and a leading artist prefix
-// (everything through the first " - ") removed, then leading track numbers
-// removed. Soulseek paths use backslash separators; slash forms work too.
-func TitleFromFilename(name string) string {
+// ParseFilename extracts a comparable title and leading track number from a
+// soulseek-style filename or path. Soulseek paths use backslash separators;
+// slash forms work too.
+func ParseFilename(name string) (title string, track int) {
 	base := name
 	if index := strings.LastIndexAny(base, `/\`); index >= 0 {
 		base = base[index+1:]
 	}
 	base = strings.TrimSuffix(base, filepath.Ext(base))
-	if dash := strings.Index(base, " - "); dash >= 0 {
-		base = base[dash+3:]
+
+	title, track = stripTrackPrefix(base)
+	if track == 0 {
+		title = base
 	}
-	if trimmed := strings.TrimLeft(base, "0123456789 .-_"); trimmed != "" {
-		base = trimmed
+
+	if dash := strings.Index(title, " - "); dash >= 0 {
+		if rest := title[dash+3:]; strings.TrimSpace(rest) != "" {
+			title = rest
+		}
 	}
-	return base
+
+	if track == 0 {
+		if trimmed := strings.TrimLeft(title, "0123456789 .-_"); trimmed != "" {
+			title = trimmed
+		}
+	}
+	return title, track
+}
+
+// TitleFromFilename returns the comparable title of a filename.
+func TitleFromFilename(name string) string {
+	title, _ := ParseFilename(name)
+	return title
+}
+
+// TrackNumber returns the leading track number of a filename, or 0.
+func TrackNumber(name string) int {
+	_, track := ParseFilename(name)
+	return track
+}
+
+func stripTrackPrefix(base string) (string, int) {
+	end := 0
+	for end < len(base) && isDigit(base[end]) {
+		end++
+	}
+	if end == 0 {
+		return base, 0
+	}
+	track := parseDigits(base[:end])
+	if end+1 < len(base) && base[end] == '-' && isDigit(base[end+1]) {
+		next := end + 1
+		for next < len(base) && isDigit(base[next]) {
+			next++
+		}
+		track = parseDigits(base[end+1 : next])
+		end = next
+	}
+	if track < 1 || track > 999 {
+		return base, 0
+	}
+	if end >= len(base) || !isSeparator(base[end]) {
+		return base, 0
+	}
+	return strings.TrimLeft(base[end:], " .-_"), track
+}
+
+func isDigit(ch byte) bool {
+	return ch >= '0' && ch <= '9'
+}
+
+func isSeparator(ch byte) bool {
+	return ch == '.' || ch == '-' || ch == '_' || ch == ' '
+}
+
+func parseDigits(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		n = n*10 + int(s[i]-'0')
+	}
+	return n
 }
 
 func Similarity(a, b string) float64 {
@@ -329,8 +402,8 @@ func Similarity(a, b string) float64 {
 	if a == "" || b == "" {
 		return 0
 	}
-	if len(a) < 3 || len(b) < 3 {
-		if strings.Contains(a, b) || strings.Contains(b, a) {
+	if len([]rune(a)) < 3 || len([]rune(b)) < 3 {
+		if strings.Contains(" "+a+" ", " "+b+" ") || strings.Contains(" "+b+" ", " "+a+" ") {
 			return 0.7
 		}
 		return 0
@@ -391,8 +464,14 @@ func trigrams(s string) map[string]struct{} {
 	return out
 }
 
+// Normalize reduces a string to lowercase alphanumeric tokens separated by
+// single spaces after NFKC folding.
+func Normalize(s string) string {
+	return normalize(s)
+}
+
 func normalize(s string) string {
-	s = norm.NFC.String(s)
+	s = norm.NFKC.String(s)
 	var builder strings.Builder
 	lastSpace := true
 	for _, ch := range strings.ToLower(s) {
