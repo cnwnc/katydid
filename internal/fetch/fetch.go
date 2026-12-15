@@ -66,6 +66,9 @@ type Want struct {
 	Error         string    `json:"error,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
+	SearchAttempt int       `json:"search_attempt,omitempty"`
+	SearchQuery   string    `json:"search_query,omitempty"`
+	SearchSince   time.Time `json:"search_since,omitempty"`
 
 	Candidates []match.Candidate `json:"candidates,omitempty"`
 	SearchID   string            `json:"search_id,omitempty"`
@@ -626,9 +629,51 @@ func (o *Orchestrator) beginSearchLocked(ctx context.Context, want Want) (Want, 
 	return want, err
 }
 
+func searchQueries(w *Want) []string {
+	raw := []string{w.Artist + " " + w.Album}
+	if w.ReleaseArtist != "" || w.ReleaseTitle != "" {
+		raw = append(raw, w.ReleaseArtist+" "+w.ReleaseTitle)
+	}
+	if w.ReleaseTitle != "" {
+		raw = append(raw, w.ReleaseTitle)
+		if w.ReleaseArtist == "" {
+			raw = append(raw, w.Artist+" "+w.ReleaseTitle)
+		}
+	}
+	queries := []string{}
+	seen := map[string]bool{}
+	for _, candidate := range raw {
+		query := strings.Join(strings.Fields(candidate), " ")
+		if query == "" {
+			continue
+		}
+		key := strings.ToLower(query)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		queries = append(queries, query)
+	}
+	return queries
+}
+
 func (o *Orchestrator) beginSearch(ctx context.Context, want *Want) error {
+	queries := searchQueries(want)
+	if len(queries) == 0 {
+		return errors.New("no search query")
+	}
+	attempt := want.SearchAttempt
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(queries) {
+		attempt = len(queries) - 1
+	}
+	query := queries[attempt]
+	want.SearchQuery = query
+	want.SearchSince = time.Now().UTC()
 	search, err := o.cfg.Slskd.CreateSearch(ctx, slskd.SearchRequest{
-		SearchText: want.Artist + " " + want.Album,
+		SearchText: query,
 		FileLimit:  500,
 	})
 	if err != nil {
@@ -637,6 +682,18 @@ func (o *Orchestrator) beginSearch(ctx context.Context, want *Want) error {
 	want.SearchID = search.ID
 	want.State = StateSearching
 	return nil
+}
+
+func (o *Orchestrator) retrySearch(ctx context.Context, w *Want) (bool, error) {
+	queries := searchQueries(w)
+	if len(w.Enqueued) > 0 || w.SearchAttempt+1 >= len(queries) {
+		return false, nil
+	}
+	o.stopSearch(w)
+	w.SearchAttempt++
+	w.Notes = append(w.Notes, fmt.Sprintf("no usable sources, retrying search as %q", queries[w.SearchAttempt]))
+	err := o.beginSearch(ctx, w)
+	return true, err
 }
 
 func (o *Orchestrator) pollSearch(ctx context.Context, want Want) {
@@ -656,7 +713,11 @@ func (o *Orchestrator) pollSearch(ctx context.Context, want Want) {
 	}
 	o.withWant(want, func(w *Want) error {
 		if !search.IsComplete {
-			if time.Since(w.UpdatedAt) > staleAfter {
+			since := w.SearchSince
+			if since.IsZero() {
+				since = w.UpdatedAt
+			}
+			if time.Since(since) > staleAfter {
 				return errors.New("search stale")
 			}
 			return nil
@@ -674,6 +735,9 @@ func (o *Orchestrator) pollSearch(ctx context.Context, want Want) {
 				}
 			}
 			if err != nil {
+				if retried, retryErr := o.retrySearch(ctx, w); retried {
+					return retryErr
+				}
 				if len(w.ExcludedPeers) > 0 {
 					return fmt.Errorf("no other peer after dropping %s: %w", strings.Join(w.ExcludedPeers, ", "), err)
 				}
@@ -753,10 +817,10 @@ func (o *Orchestrator) pollSearch(ctx context.Context, want Want) {
 		}
 		if len(applied) < len(pick.plan) {
 			if len(w.Enqueued) == 0 {
-				// a fresh pick with a batch lost is void: re-pick
-				// next tick without the dropped peers; anything the
-				// surviving batches already enqueued re-picks as a
-				// harmless duplicate
+				for _, file := range applied {
+					recordAbandoned(w, file.Filename, file.Size)
+				}
+				o.purgeDownloads(w)
 				return nil
 			}
 			// a failover round keeps its dead files flagged and
@@ -849,6 +913,7 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 	type candidate struct {
 		peer string
 		file slskd.File
+		id   sourceCandidate
 	}
 	// every peer's reported upload speed, with a common fallback (the
 	// median of reported speeds) for peers that never report one; peers
@@ -886,11 +951,14 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 	// a replacement: planning it leaves the live slot double-booked
 	// under one name and wedges the staging count check
 	liveName := map[string]bool{}
+	liveFiles := []slskd.File{}
 	for _, file := range w.Enqueued {
 		if _, dead := w.Excluded[file.Filename]; !dead {
 			liveName[file.Filename] = true
+			liveFiles = append(liveFiles, file)
 		}
 	}
+	liveSources := analyzeSources(liveFiles)
 	for _, response := range search.Responses {
 		excludedPeer := false
 		for _, peer := range append(append([]string{}, w.ExcludedPeers...), blacklisted...) {
@@ -902,6 +970,7 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 		if excludedPeer {
 			continue
 		}
+		files := []slskd.File{}
 		for _, file := range response.Files {
 			if file.IsLocked || !audioExtensions[strings.ToLower(filepath.Ext(remoteName(file.Filename)))] {
 				continue
@@ -909,11 +978,11 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 			if fileEdition(file) != desired {
 				continue
 			}
-			idx := fileIndex(file, w.TrackTitles)
-			if idx < 0 {
-				continue
-			}
-			perIndex[idx] = append(perIndex[idx], candidate{peer: response.Username, file: file})
+			files = append(files, file)
+		}
+		assigned, _ := assignTracks(files, w.TrackTitles)
+		for _, c := range assigned {
+			perIndex[c.slot] = append(perIndex[c.slot], candidate{peer: response.Username, file: c.file, id: c})
 		}
 	}
 	plan := pickAssignments{owners: map[string]string{}, slots: map[string]int{}}
@@ -938,6 +1007,16 @@ func failoverPlan(w *Want, search *slskd.Search, blacklisted []string) (pickAssi
 		burned[deadPeer] = true
 		for _, c := range perIndex[index] {
 			if burned[c.peer] || liveName[c.file.Filename] {
+				continue
+			}
+			duplicate := false
+			for _, live := range liveSources {
+				if sameSource(c.id, live) {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
 				continue
 			}
 			options = append(options, c)
@@ -1096,6 +1175,12 @@ func (o *Orchestrator) dropStalledPeers(ctx context.Context, w *Want, byOwner ma
 		// queued zombie could revive later over a tree purge already
 		// swept, so they and their partial data go now
 		for _, transfer := range byOwner[owner] {
+			if _, bound := w.Paths[transfer.Filename]; bound {
+				continue
+			}
+			if slskd.TransferSucceeded(transfer.State) {
+				continue
+			}
 			o.abandonTransfer(ctx, w, owner, transfer)
 		}
 		o.strike(owner)
@@ -1105,7 +1190,7 @@ func (o *Orchestrator) dropStalledPeers(ctx context.Context, w *Want, byOwner ma
 		return nil
 	}
 	w.Notes = append(w.Notes, "stalled peer dropped: "+strings.Join(dropped, "; "))
-	if len(w.Excluded) >= maxPeers {
+	if burnedPeerCount(w) >= maxPeers {
 		missing := len(w.Enqueued) - len(w.Paths)
 		return fmt.Errorf("gave up after %d file(s) exhausted their peers; %d track(s) unsourced", len(w.Excluded), missing)
 	}
@@ -1274,6 +1359,11 @@ func (o *Orchestrator) pollTransfers(ctx context.Context, want Want) {
 							// our server link, not the peer: hold instead of
 							// marking the batch broken
 							noteOnce(w, "re-enqueue paused: slskd server disconnected")
+							for _, file := range files {
+								if w.Attempts[file.Filename] > 0 {
+									w.Attempts[file.Filename]--
+								}
+							}
 							continue
 						}
 						broken = append(broken, fmt.Sprintf("%s: %v", peer, err))
@@ -1288,7 +1378,7 @@ func (o *Orchestrator) pollTransfers(ctx context.Context, want Want) {
 					w.Notes = append(w.Notes, "re-enqueue failed, will retry: "+strings.Join(broken, "; "))
 				}
 			}
-			if len(w.Excluded) >= maxPeers {
+			if burnedPeerCount(w) >= maxPeers {
 				// every slot has burned through its peers
 				missing := len(w.Enqueued) - len(w.Paths)
 				return fmt.Errorf("gave up after %d file(s) exhausted their peers; %d track(s) unsourced", len(w.Excluded), missing)
@@ -1394,6 +1484,16 @@ func (o *Orchestrator) switchPeer(ctx context.Context, w *Want, reason string, d
 func liveFileDead(w *Want, filename string) bool {
 	_, dead := w.Excluded[filename]
 	return dead
+}
+
+func burnedPeerCount(w *Want) int {
+	peers := map[string]bool{}
+	for _, peer := range w.Excluded {
+		if peer != "" {
+			peers[peer] = true
+		}
+	}
+	return len(peers)
 }
 
 // containsPeer reports whether the list already records the peer.
@@ -2003,32 +2103,189 @@ func desiredEdition(w *Want) string {
 // fails instead of pulling partial or tribute junk.
 const minCoverage = 0.6
 
-// coverage is how well a peer's files cover a release track list: each
-// file is greedily matched to an unclaimed title and only reasonably
-// close matches count.
-func coverageOf(files []slskd.File, titles []string) (float64, []slskd.File) {
-	used := make([]bool, len(titles))
-	matched := []slskd.File{}
+type sourceCandidate struct {
+	file  slskd.File
+	title string
+	track int
+	norm  string
+	slot  int
+	sim   float64
+}
+
+func analyzeSources(files []slskd.File) []sourceCandidate {
+	cands := make([]sourceCandidate, 0, len(files))
 	for _, file := range files {
-		guess := match.TitleFromFilename(file.Filename)
-		best, bestSim := -1, 0.0
-		for i, title := range titles {
-			if used[i] {
+		title, track := match.ParseFilename(file.Filename)
+		cands = append(cands, sourceCandidate{
+			file:  file,
+			title: title,
+			track: track,
+			norm:  match.Normalize(title),
+			slot:  -1,
+		})
+	}
+	return cands
+}
+
+func sameSource(a, b sourceCandidate) bool {
+	if a.norm == "" || b.norm == "" {
+		return false
+	}
+	sameTrack := a.track > 0 && a.track == b.track
+	sim := match.Similarity(a.title, b.title)
+	if sameTrack && sim >= 0.75 {
+		return true
+	}
+	if a.norm == b.norm && (a.track == 0 || b.track == 0 || sameTrack) {
+		return true
+	}
+	return sim >= 0.9 && (a.track == 0 || b.track == 0 || sameTrack)
+}
+
+func dedupeSources(cands []sourceCandidate) []sourceCandidate {
+	parent := make([]int, len(cands))
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		if parent[x] != x {
+			parent[x] = find(parent[x])
+		}
+		return parent[x]
+	}
+	for i := 0; i < len(cands); i++ {
+		for j := i + 1; j < len(cands); j++ {
+			if !sameSource(cands[i], cands[j]) {
 				continue
 			}
-			if sim := match.Similarity(guess, title); sim > bestSim {
-				best, bestSim = i, sim
+			ri, rj := find(i), find(j)
+			if ri != rj {
+				parent[ri] = rj
 			}
 		}
-		if best >= 0 && bestSim >= match.FileTitleSim {
-			used[best] = true
-			matched = append(matched, file)
+	}
+	groups := map[int][]sourceCandidate{}
+	for i, c := range cands {
+		root := find(i)
+		groups[root] = append(groups[root], c)
+	}
+	preferred := func(a, b sourceCandidate) bool {
+		aFlac := strings.EqualFold(filepath.Ext(remoteName(a.file.Filename)), ".flac")
+		bFlac := strings.EqualFold(filepath.Ext(remoteName(b.file.Filename)), ".flac")
+		if aFlac != bFlac {
+			return aFlac
+		}
+		if (a.track > 0) != (b.track > 0) {
+			return a.track > 0
+		}
+		if a.file.Size != b.file.Size {
+			return a.file.Size > b.file.Size
+		}
+		return a.file.Filename < b.file.Filename
+	}
+	reps := make([]sourceCandidate, 0, len(groups))
+	for _, group := range groups {
+		best := group[0]
+		for _, c := range group[1:] {
+			if preferred(c, best) {
+				best = c
+			}
+		}
+		reps = append(reps, best)
+	}
+	sort.Slice(reps, func(i, j int) bool {
+		return reps[i].file.Filename < reps[j].file.Filename
+	})
+	return reps
+}
+
+func assignTracks(files []slskd.File, titles []string) ([]sourceCandidate, float64) {
+	reps := dedupeSources(analyzeSources(files))
+	if len(titles) == 0 {
+		sort.Slice(reps, func(i, j int) bool {
+			return reps[i].file.Filename < reps[j].file.Filename
+		})
+		for i := range reps {
+			reps[i].slot = i
+		}
+		return reps, 1.0
+	}
+	type pair struct {
+		rep   int
+		title int
+		sim   float64
+		score float64
+	}
+	pairs := []pair{}
+	for i, rep := range reps {
+		for ti, title := range titles {
+			sim := match.Similarity(rep.title, title)
+			trackMatch := rep.track > 0 && rep.track == ti+1
+			if sim < match.FileTitleSim && !trackMatch {
+				continue
+			}
+			score := sim
+			if trackMatch {
+				score += 0.15
+				if score > 1 {
+					score = 1
+				}
+			}
+			pairs = append(pairs, pair{rep: i, title: ti, sim: sim, score: score})
 		}
 	}
-	if len(titles) == 0 {
-		return 0, nil
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].score != pairs[j].score {
+			return pairs[i].score > pairs[j].score
+		}
+		if pairs[i].sim != pairs[j].sim {
+			return pairs[i].sim > pairs[j].sim
+		}
+		fi := reps[pairs[i].rep].file.Filename
+		fj := reps[pairs[j].rep].file.Filename
+		if fi != fj {
+			return fi < fj
+		}
+		return pairs[i].title < pairs[j].title
+	})
+	usedRep := make([]bool, len(reps))
+	usedTitle := make([]bool, len(titles))
+	assigned := []sourceCandidate{}
+	for _, p := range pairs {
+		if usedRep[p.rep] || usedTitle[p.title] {
+			continue
+		}
+		usedRep[p.rep] = true
+		usedTitle[p.title] = true
+		c := reps[p.rep]
+		c.slot = p.title
+		c.sim = p.sim
+		assigned = append(assigned, c)
 	}
-	return float64(len(matched)) / float64(len(titles)), matched
+	sort.Slice(assigned, func(i, j int) bool {
+		if assigned[i].slot != assigned[j].slot {
+			return assigned[i].slot < assigned[j].slot
+		}
+		return assigned[i].file.Filename < assigned[j].file.Filename
+	})
+	return assigned, float64(len(assigned)) / float64(len(titles))
+}
+
+func assignedFiles(assigned []sourceCandidate) []slskd.File {
+	files := make([]slskd.File, 0, len(assigned))
+	for _, c := range assigned {
+		files = append(files, c.file)
+	}
+	return files
+}
+
+func assignedSlots(assigned []sourceCandidate) map[string]int {
+	slots := map[string]int{}
+	for _, c := range assigned {
+		slots[c.file.Filename] = c.slot
+	}
+	return slots
 }
 
 // pickAssignments is the outcome of source picking: the files to
@@ -2055,6 +2312,7 @@ type offer struct {
 	coverage    float64
 	files       []slskd.File
 	flac        []slskd.File
+	slots       map[string]int
 	uploadSpeed int64
 }
 
@@ -2088,20 +2346,28 @@ func pickSource(search *slskd.Search, titles []string, trackCount int, excluded 
 		if len(files) == 0 {
 			continue
 		}
-		choice := offer{peer: response.Username, files: files, uploadSpeed: response.UploadSpeed}
+		choice := offer{peer: response.Username, uploadSpeed: response.UploadSpeed}
 		if len(titles) > 0 {
-			choice.coverage, choice.files = coverageOf(files, titles)
-			choice.score = choice.coverage
-		} else if trackCount > 0 {
-			delta := len(files) - trackCount
-			if delta < 0 {
-				delta = 0 - delta
-			}
-			choice.coverage = float64(len(files)) / float64(trackCount)
-			choice.score = 1.0 - float64(delta)/float64(trackCount)
+			assigned, cov := assignTracks(files, titles)
+			choice.files = assignedFiles(assigned)
+			choice.slots = assignedSlots(assigned)
+			choice.coverage = cov
+			choice.score = cov
 		} else {
-			choice.coverage = 1
-			choice.score = 0.5
+			assigned, _ := assignTracks(files, nil)
+			choice.files = assignedFiles(assigned)
+			choice.slots = assignedSlots(assigned)
+			if trackCount > 0 {
+				delta := len(choice.files) - trackCount
+				if delta < 0 {
+					delta = 0 - delta
+				}
+				choice.coverage = float64(len(choice.files)) / float64(trackCount)
+				choice.score = 1.0 - float64(delta)/float64(trackCount)
+			} else {
+				choice.coverage = 1
+				choice.score = 0.5
+			}
 		}
 		for _, file := range choice.files {
 			if strings.EqualFold(filepath.Ext(remoteName(file.Filename)), ".flac") {
@@ -2150,12 +2416,10 @@ func pickSource(search *slskd.Search, titles []string, trackCount int, excluded 
 		return remoteName(best.files[i].Filename) < remoteName(best.files[j].Filename)
 	})
 	owners := map[string]string{}
-	slots := map[string]int{}
 	for _, file := range best.files {
 		owners[file.Filename] = best.peer
-		slots[file.Filename] = fileIndex(file, titles)
 	}
-	return pickAssignments{plan: best.files, owners: owners, slots: slots}, nil
+	return pickAssignments{plan: best.files, owners: owners, slots: best.slots}, nil
 }
 
 // fileWeight gives one file an assignment weight: its size when positive,
@@ -2213,7 +2477,6 @@ func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) 
 	sort.SliceStable(byFlac, func(i, j int) bool {
 		return len(byFlac[i].flac) > len(byFlac[j].flac)
 	})
-	covered := map[int]bool{}
 	plan := []slskd.File{}
 	owners := map[string]string{}
 	slots := map[string]int{}
@@ -2248,40 +2511,44 @@ func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) 
 	for i, lane := range byFlac {
 		speeds[i] = effectiveSpeed(lane.uploadSpeed, fallback)
 	}
+	bySlot := make([]map[int]slskd.File, len(byFlac))
+	for i, lane := range byFlac {
+		assigned, _ := assignTracks(lane.flac, titles)
+		laneSlots := map[int]slskd.File{}
+		laneSim := map[int]float64{}
+		for _, c := range assigned {
+			if _, exists := laneSlots[c.slot]; exists && c.sim <= laneSim[c.slot] {
+				continue
+			}
+			laneSlots[c.slot] = c.file
+			laneSim[c.slot] = c.sim
+		}
+		bySlot[i] = laneSlots
+	}
 	assigned := make([]int64, len(byFlac))
 	for idx := range titles {
 		pick := -1
 		bestProjected := 0.0
-		for i, lane := range byFlac {
-			var candidate *slskd.File
-			for j, file := range lane.flac {
-				if fileIndex(file, titles) == idx {
-					candidate = &lane.flac[j]
-					break
-				}
-			}
-			if candidate == nil {
+		var chosen slskd.File
+		for i := range byFlac {
+			candidate, ok := bySlot[i][idx]
+			if !ok {
 				continue
 			}
-			projected := float64(assigned[i]+fileWeight(*candidate)) / float64(speeds[i])
+			projected := float64(assigned[i]+fileWeight(candidate)) / float64(speeds[i])
 			if pick < 0 || projected < bestProjected {
 				pick = i
 				bestProjected = projected
+				chosen = candidate
 			}
 		}
 		if pick < 0 {
 			return pickAssignments{}, fmt.Errorf("no flac peer covers track %d", idx+1)
 		}
-		for _, file := range byFlac[pick].flac {
-			if fileIndex(file, titles) == idx {
-				covered[idx] = true
-				plan = append(plan, file)
-				owners[file.Filename] = byFlac[pick].peer
-				slots[file.Filename] = idx
-				assigned[pick] += fileWeight(file)
-				break
-			}
-		}
+		plan = append(plan, chosen)
+		owners[chosen.Filename] = byFlac[pick].peer
+		slots[chosen.Filename] = idx
+		assigned[pick] += fileWeight(chosen)
 	}
 	if len(plan) < len(titles) {
 		return pickAssignments{}, fmt.Errorf("flac pool covers %d of %d tracks", len(plan), len(titles))
@@ -2297,22 +2564,6 @@ func assembleFlacPool(offers []offer, titles []string) (pickAssignments, error) 
 		return remoteName(plan[i].Filename) < remoteName(plan[j].Filename)
 	})
 	return pickAssignments{plan: plan, owners: owners, slots: slots}, nil
-}
-
-// fileIndex locates the track a soulseek file matches in the release
-// list, reusing the title matcher; -1 when nothing fits.
-func fileIndex(file slskd.File, titles []string) int {
-	guess := match.TitleFromFilename(file.Filename)
-	best, bestSim := -1, 0.0
-	for i, title := range titles {
-		if sim := match.Similarity(guess, title); sim > bestSim {
-			best, bestSim = i, sim
-		}
-	}
-	if best < 0 || bestSim < match.FileTitleSim {
-		return -1
-	}
-	return best
 }
 
 // remoteParent and remoteName handle soulseek backslash paths portably.

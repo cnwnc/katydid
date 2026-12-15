@@ -2594,15 +2594,25 @@ func TestFreshPickFailsWhenOnlyOtherEditionExists(t *testing.T) {
 	want, _ := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
 	orchestrator.Tick(context.Background())
 	found := find(t, orchestrator, want.ID)
-	search := slskdFake.searches[found.SearchID]
-	search.IsComplete = true
-	search.Responses = []slskd.Response{{
+	responses := []slskd.Response{{
 		Username: "standard", Files: []slskd.File{
 			{Filename: `s\SAETIA\01 - vault.flac`, Size: 9},
 			{Filename: `s\SAETIA\02 - orbit.flac`, Size: 19},
 		},
 	}}
-	orchestrator.Tick(context.Background())
+	for attempt := 0; attempt < 10; attempt++ {
+		found = find(t, orchestrator, want.ID)
+		if found.State == fetch.StateFailed {
+			break
+		}
+		search := slskdFake.searches[found.SearchID]
+		if search == nil {
+			t.Fatalf("state %q has no active search", found.State)
+		}
+		search.IsComplete = true
+		search.Responses = responses
+		orchestrator.Tick(context.Background())
+	}
 	found = find(t, orchestrator, want.ID)
 	if found.State != fetch.StateFailed {
 		t.Fatalf("state %q err %q, want failed", found.State, found.Error)
@@ -3127,5 +3137,319 @@ func TestFailoverExcludesBoundFilesFromLiveLoad(t *testing.T) {
 	}
 	if _, got := w.Owners[`zed\01 - vault.flac`]; got {
 		t.Fatalf("zed must not take the dead slot: owners %v", w.Owners)
+	}
+}
+
+func TestDuplicateCopyDoesNotFillAnotherTrack(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("Alpha", "Alpine")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "someartist", Album: "somealbum", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username:          "peer",
+		HasFreeUploadSlot: true,
+		Files: []slskd.File{
+			{Filename: `Album\01 - Alpha.flac`, Size: 100},
+			{Filename: `Album\01 - Alpha (copy).flac`, Size: 101},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateFailed {
+		t.Fatalf("state = %q (%s), want failed at coverage 1/2", found.State, found.Error)
+	}
+	if len(slskdFake.enqueuedSeq) != 0 {
+		t.Fatalf("nothing should be enqueued: %+v", slskdFake.enqueuedSeq)
+	}
+}
+
+func TestDuplicateCopiesCollapseToOneSlot(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("Alpha", "Beta")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "someartist", Album: "somealbum", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username:          "peer",
+		HasFreeUploadSlot: true,
+		Files: []slskd.File{
+			{Filename: `Album\01 - Alpha.flac`, Size: 100},
+			{Filename: `Album\01 - Alpha (copy).flac`, Size: 101},
+			{Filename: `Album\02 - Beta.flac`, Size: 102},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state = %q (%s), want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 2 || len(slskdFake.enqueued["peer"]) != 2 {
+		t.Fatalf("enqueued want=%d peer=%d, want exactly 2", len(found.Enqueued), len(slskdFake.enqueued["peer"]))
+	}
+	slots := map[int]bool{}
+	for _, file := range found.Enqueued {
+		slot, ok := found.Slots[file.Filename]
+		if !ok {
+			t.Fatalf("no slot for %s: %v", file.Filename, found.Slots)
+		}
+		slots[slot] = true
+	}
+	if len(slots) != 2 || !slots[0] || !slots[1] {
+		t.Fatalf("slots = %v, want 0 and 1", slots)
+	}
+}
+
+func TestFlacAndMp3CopiesPreferFlac(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("Alpha", "Beta")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "someartist", Album: "somealbum", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username:          "peer",
+		HasFreeUploadSlot: true,
+		Files: []slskd.File{
+			{Filename: `Album\01 - Alpha.flac`, Size: 100},
+			{Filename: `Album\01 - Alpha.mp3`, Size: 50},
+			{Filename: `Album\02 - Beta.flac`, Size: 102},
+			{Filename: `Album\02 - Beta.mp3`, Size: 51},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state = %q (%s), want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 2 || len(slskdFake.enqueued["peer"]) != 2 {
+		t.Fatalf("enqueued want=%d peer=%d, want exactly 2", len(found.Enqueued), len(slskdFake.enqueued["peer"]))
+	}
+	for _, file := range found.Enqueued {
+		if strings.ToLower(filepath.Ext(file.Filename)) != ".flac" {
+			t.Fatalf("enqueued lossy file %q, want flac", file.Filename)
+		}
+	}
+}
+
+func TestNoTitleDedupesCopies(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver()
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, _ := orchestrator.Add(fetch.Spec{Artist: "someartist", Album: "somealbum", Year: 0, GroupID: ""})
+	orchestrator.Tick(context.Background())
+	found := find(t, orchestrator, want.ID)
+	search := slskdFake.searches[found.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username:          "peer",
+		HasFreeUploadSlot: true,
+		Files: []slskd.File{
+			{Filename: `Album\01 - Alpha.flac`, Size: 100},
+			{Filename: `Album\01 - Alpha.mp3`, Size: 50},
+			{Filename: `Album\02 - Beta.flac`, Size: 102},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	found = find(t, orchestrator, want.ID)
+	if found.State != fetch.StateDownloading {
+		t.Fatalf("state = %q (%s), want downloading", found.State, found.Error)
+	}
+	if len(found.Enqueued) != 2 || len(slskdFake.enqueued["peer"]) != 2 {
+		t.Fatalf("enqueued want=%d peer=%d, want exactly 2", len(found.Enqueued), len(slskdFake.enqueued["peer"]))
+	}
+	for _, file := range found.Enqueued {
+		if strings.ToLower(filepath.Ext(file.Filename)) != ".flac" {
+			t.Fatalf("enqueued lossy file %q, want flac", file.Filename)
+		}
+	}
+}
+
+func TestSearchFallsBackToResolvedNames(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("One")
+	katydFake.resolveGroup.Candidates[0].Artist = "Real Artist"
+	katydFake.resolveGroup.Candidates[0].Title = "Real Album"
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, err := orchestrator.Add(fetch.Spec{Artist: "typed", Album: "typo", Year: 0, GroupID: ""})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	search := slskdFake.searches[want.SearchID]
+	if search == nil || search.SearchText != "typed typo" {
+		t.Fatalf("first search = %+v, want typed typo", search)
+	}
+
+	search.IsComplete = true
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	search = slskdFake.searches[want.SearchID]
+	if search == nil || search.SearchText != "Real Artist Real Album" {
+		t.Fatalf("second search = %+v, want Real Artist Real Album", search)
+	}
+	if want.SearchAttempt != 1 {
+		t.Fatalf("search attempt = %d, want 1", want.SearchAttempt)
+	}
+
+	search.IsComplete = true
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	search = slskdFake.searches[want.SearchID]
+	if search == nil || search.SearchText != "Real Album" {
+		t.Fatalf("third search = %+v, want Real Album", search)
+	}
+
+	search.IsComplete = true
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	if want.State != fetch.StateFailed {
+		t.Fatalf("exhausted searches should fail the want: state %q query %q error %q", want.State, want.SearchQuery, want.Error)
+	}
+}
+
+func TestPartialFreshEnqueueCleansApplied(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("vault", "orbit", "storm", "ground")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, err := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	search := slskdFake.searches[want.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{
+		{Username: "halfa", HasFreeUploadSlot: true, Files: []slskd.File{
+			{Filename: `a\SAETIA\01 - vault.flac`, Size: 9},
+			{Filename: `a\SAETIA\02 - orbit.flac`, Size: 19},
+		}},
+		{Username: "halfb", Files: []slskd.File{
+			{Filename: `b\saetia\03 - storm.flac`, Size: 29},
+			{Filename: `b\saetia\04 - ground.flac`, Size: 39},
+		}},
+	}
+	slskdFake.downloads = []slskd.UserResponse{
+		{Username: "halfa", Directories: []slskd.DirectoryResponse{{Files: []slskd.Transfer{
+			{ID: "t1", Filename: `a\SAETIA\01 - vault.flac`, Size: 9, State: "Queued, Remotely"},
+		}}}},
+		{Username: "halfb", Directories: []slskd.DirectoryResponse{{Files: []slskd.Transfer{
+			{ID: "t2", Filename: `b\saetia\03 - storm.flac`, Size: 29, State: "Queued, Remotely"},
+		}}}},
+	}
+	slskdFake.failEnqueue = map[string]error{
+		"halfb": errors.New(`status 500: "Failed to connect to user halfb"`),
+	}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	if want.State != fetch.StateSearching || len(want.Enqueued) != 0 {
+		t.Fatalf("partial fresh enqueue should leave the want searching empty: state %q enqueued %d error %q", want.State, len(want.Enqueued), want.Error)
+	}
+	removedSuccessful, removedFailed := false, false
+	for _, r := range slskdFake.removed {
+		if r.user == "halfa" && r.id == "t1" && r.local {
+			removedSuccessful = true
+		}
+		if r.user == "halfb" && r.id == "t2" {
+			removedFailed = true
+		}
+	}
+	if !removedSuccessful {
+		t.Fatalf("the applied transfer should be removed with local data: %+v", slskdFake.removed)
+	}
+	if removedFailed {
+		t.Fatalf("the failed peer's un-enqueued transfer must not be removed: %+v", slskdFake.removed)
+	}
+}
+
+func TestServerDownDoesNotBurnAttempts(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("vault", "orbit")
+	orchestrator, _ := harness(t, slskdFake, katydFake)
+	want, err := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	search := slskdFake.searches[want.SearchID]
+	search.IsComplete = true
+	search.Responses = []slskd.Response{{
+		Username: "peer", HasFreeUploadSlot: true,
+		Files: []slskd.File{
+			{Filename: `dir\SAETIA\01 - vault.flac`, Size: 9},
+			{Filename: `dir\SAETIA\02 - orbit.flac`, Size: 19},
+		},
+	}}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	if want.State != fetch.StateDownloading {
+		t.Fatalf("setup: want should download: state %q error %q", want.State, want.Error)
+	}
+	file := `dir\SAETIA\01 - vault.flac`
+	slskdFake.downloads = []slskd.UserResponse{{Username: "peer", Directories: []slskd.DirectoryResponse{{Files: []slskd.Transfer{
+		{ID: "t1", Filename: file, Size: 9, State: "Completed, Errored", Exception: strPtr("Too many files")},
+		{ID: "t2", Filename: `dir\SAETIA\02 - orbit.flac`, Size: 19, State: "Queued, Remotely"},
+	}}}}}
+	slskdFake.failEnqueue = map[string]error{"peer": fmt.Errorf(
+		`POST /api/v0/transfers/downloads/peer: status 500: "The server connection must be connected and logged in to fetch user endpoint (currently: Disconnected)"`)}
+	for i := 0; i < 4; i++ {
+		orchestrator.Tick(context.Background())
+		want = find(t, orchestrator, want.ID)
+		if want.Attempts[file] != 0 {
+			t.Fatalf("tick %d burned attempts during the outage: %v", i+1, want.Attempts)
+		}
+	}
+	slskdFake.failEnqueue = nil
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	if want.State != fetch.StateDownloading || want.Attempts[file] != 1 {
+		t.Fatalf("after the outage the retry should count once: state %q attempts %v error %q", want.State, want.Attempts, want.Error)
+	}
+}
+
+func TestSearchStaleUsesSearchStart(t *testing.T) {
+	slskdFake := newFakeSlskd()
+	katydFake := autoTitlesResolver("vault")
+	dir := t.TempDir()
+	store, err := fetch.OpenStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	orchestrator := fetch.New(store, fetch.Config{
+		Slskd:        slskdFake,
+		Katyd:        katydFake,
+		DownloadsDir: filepath.Join(dir, "downloads"),
+	})
+	want, err := orchestrator.Add(fetch.Spec{Artist: "saetia", Album: "saetia", Year: 0, GroupID: ""})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	search := slskdFake.searches[want.SearchID]
+	if search == nil || search.IsComplete {
+		t.Fatalf("setup: want should have an incomplete search: %+v", search)
+	}
+	now := time.Now().UTC()
+	store.Want.Wants[0].SearchSince = now.Add(-7 * time.Hour)
+	store.Want.Wants[0].UpdatedAt = now
+	if err := store.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	orchestrator.Tick(context.Background())
+	want = find(t, orchestrator, want.ID)
+	if want.State != fetch.StateFailed || !strings.Contains(want.Error, "search stale") {
+		t.Fatalf("state %q error %q, want failed with search stale", want.State, want.Error)
 	}
 }
