@@ -309,15 +309,24 @@ func Coverage(titles []string, release *mb.Release) float64 {
 // soulseek-style filename or path. Soulseek paths use backslash separators;
 // slash forms work too.
 func ParseFilename(name string) (title string, track int) {
+	title, track, _ = ParseFilenameDisc(name)
+	return title, track
+}
+
+// ParseFilenameDisc extracts a comparable title, leading track number, and
+// leading disc number from a filename. A "N-MM" prefix carries disc N and
+// track MM; a plain "NN" prefix carries track NN with disc 0.
+func ParseFilenameDisc(name string) (title string, track, disc int) {
 	base := name
 	if index := strings.LastIndexAny(base, `/\`); index >= 0 {
 		base = base[index+1:]
 	}
 	base = strings.TrimSuffix(base, filepath.Ext(base))
 
-	title, track = stripTrackPrefix(base)
+	title, track, disc = stripTrackPrefix(base)
 	if track == 0 {
 		title = base
+		disc = 0
 	}
 
 	if dash := strings.Index(title, " - "); dash >= 0 {
@@ -331,7 +340,7 @@ func ParseFilename(name string) (title string, track int) {
 			title = trimmed
 		}
 	}
-	return title, track
+	return title, track, disc
 }
 
 // TitleFromFilename returns the comparable title of a filename.
@@ -346,30 +355,36 @@ func TrackNumber(name string) int {
 	return track
 }
 
-func stripTrackPrefix(base string) (string, int) {
+func stripTrackPrefix(base string) (string, int, int) {
 	end := 0
 	for end < len(base) && isDigit(base[end]) {
 		end++
 	}
 	if end == 0 {
-		return base, 0
+		return base, 0, 0
 	}
-	track := parseDigits(base[:end])
+	first := parseDigits(base[:end])
+	track := first
+	disc := 0
 	if end+1 < len(base) && base[end] == '-' && isDigit(base[end+1]) {
+		if first > 99 {
+			return base, 0, 0
+		}
 		next := end + 1
 		for next < len(base) && isDigit(base[next]) {
 			next++
 		}
+		disc = first
 		track = parseDigits(base[end+1 : next])
 		end = next
 	}
 	if track < 1 || track > 999 {
-		return base, 0
+		return base, 0, 0
 	}
 	if end >= len(base) || !isSeparator(base[end]) {
-		return base, 0
+		return base, 0, 0
 	}
-	return strings.TrimLeft(base[end:], " .-_"), track
+	return strings.TrimLeft(base[end:], " .-_"), track, disc
 }
 
 func isDigit(ch byte) bool {

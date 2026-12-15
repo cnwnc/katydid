@@ -310,6 +310,8 @@ func TestTitleFromFilename(t *testing.T) {
 		{"01 Notres Langues.flac", "Notres Langues"},
 		{"02. Second Song.flac", "Second Song"},
 		{"01 - First Song.flac", "First Song"},
+		{"100 - Song.flac", "Song"},
+		{"1984-01 - Song.flac", "Song"},
 		// track number and artist prefix together; the artist segment behind
 		// the first " - " after the track prefix is removed
 		{"01 - Artist - Song (Remix).flac", "Song (Remix)"},
@@ -336,6 +338,8 @@ func TestParseFilenameTrackNumbers(t *testing.T) {
 		wantTrack int
 	}{
 		{"01 - Song.flac", "Song", 1},
+		{"100 - Song.flac", "Song", 100},
+		{"1984-01 - Song.flac", "Song", 0},
 		{"1-02 - Song.flac", "Song", 2},
 		{"02. Second Song.flac", "Second Song", 2},
 		{"Artist - Song.flac", "Song", 0},
@@ -349,6 +353,29 @@ func TestParseFilenameTrackNumbers(t *testing.T) {
 		}
 		if got := TrackNumber(tc.name); got != tc.wantTrack {
 			t.Errorf("TrackNumber(%q): got %d, want %d", tc.name, got, tc.wantTrack)
+		}
+	}
+}
+
+func TestParseFilenameDisc(t *testing.T) {
+	cases := []struct {
+		name      string
+		wantTitle string
+		wantTrack int
+		wantDisc  int
+	}{
+		{"1-02 - Song.flac", "Song", 2, 1},
+		{"02 - Song.flac", "Song", 2, 0},
+		{"100 - Song.flac", "Song", 100, 0},
+		{"2-03 - Other.flac", "Other", 3, 2},
+		{"1984-01 - Song.flac", "Song", 0, 0},
+		{"Superdisc.flac", "Superdisc", 0, 0},
+	}
+	for _, tc := range cases {
+		title, track, disc := ParseFilenameDisc(tc.name)
+		if title != tc.wantTitle || track != tc.wantTrack || disc != tc.wantDisc {
+			t.Errorf("ParseFilenameDisc(%q): got (%q, %d, %d), want (%q, %d, %d)",
+				tc.name, title, track, disc, tc.wantTitle, tc.wantTrack, tc.wantDisc)
 		}
 	}
 }
