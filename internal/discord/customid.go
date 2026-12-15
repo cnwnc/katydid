@@ -7,6 +7,7 @@ const (
 	customExpand = "expand"
 	customPick   = "pick"
 	customAdd    = "add:"
+	customRetry  = "retry:"
 )
 
 type actionKind int
@@ -17,6 +18,7 @@ const (
 	actionExpand
 	actionAdd
 	actionPick
+	actionRetry
 )
 
 type action struct {
@@ -39,6 +41,9 @@ func parseAction(customID string, values []string) action {
 	}
 	if rest, ok := strings.CutPrefix(customID, customAdd); ok && rest != "" {
 		return action{kind: actionAdd, value: rest}
+	}
+	if rest, ok := strings.CutPrefix(customID, customRetry); ok && rest != "" {
+		return action{kind: actionRetry, value: rest}
 	}
 	return action{}
 }

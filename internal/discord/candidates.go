@@ -19,6 +19,7 @@ const (
 	addButtonLabel    = "Add this"
 	cancelButtonLabel = "Cancel"
 	expandButtonLabel = "Show more"
+	retryButtonLabel  = "Retry"
 )
 
 // menuOptions builds up to limit select options, skipping candidates without an id.

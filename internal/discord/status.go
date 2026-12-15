@@ -15,63 +15,93 @@ const (
 	stateSkipped       = "skipped"
 	stateFailed        = "failed"
 
-	notesTailSize = 2
-	wantNoteLimit = 5
-	listLineLimit = 30
+	listLabelLimit = 60
+	listLineLimit  = 20
+	wantErrorLimit = 200
 )
 
 func terminalState(state string) bool {
 	return state == stateImported || state == stateSkipped || state == stateFailed
 }
 
+func stateLabel(state string) string {
+	switch state {
+	case stateQueued:
+		return "queued"
+	case stateSearching:
+		return "searching"
+	case stateDownloading:
+		return "downloading"
+	case stateNeedsRelease:
+		return "needs release"
+	case stateNeedsDecision:
+		return "needs decision"
+	case stateImported:
+		return "imported"
+	case stateSkipped:
+		return "skipped"
+	case stateFailed:
+		return "failed"
+	default:
+		return state
+	}
+}
+
+func failureCause(err string) string {
+	if err == "" {
+		return ""
+	}
+	lower := strings.ToLower(err)
+	switch {
+	case strings.Contains(lower, "cancelled by operator"):
+		return "Cancelled."
+	case strings.Contains(lower, "no musicbrainz candidates"):
+		return "No MusicBrainz match."
+	case strings.Contains(lower, "no usable audio files"):
+		return "No sources found."
+	case strings.Contains(lower, "covers only"):
+		return "No complete source found."
+	case strings.Contains(lower, "expired"):
+		return "Timed out."
+	case strings.Contains(lower, "gave up"):
+		return "No sources left."
+	default:
+		return ""
+	}
+}
+
 // statusLine renders the poll status update for a want.
 func statusLine(w Want) string {
-	var b strings.Builder
 	switch w.State {
 	case stateImported:
-		b.WriteString("Imported: " + w.Label())
+		return "Imported: " + w.Label()
 	case stateSkipped:
-		b.WriteString("Skipped " + w.Label() + ".")
+		return "Skipped " + w.Label() + "."
 	case stateFailed:
-		if w.Error != "" {
-			b.WriteString("Failed " + w.Label() + ": " + w.Error)
-		} else {
-			b.WriteString("Failed " + w.Label() + ".")
+		line := "Failed: " + w.Label() + "."
+		if cause := failureCause(w.Error); cause != "" {
+			line += " " + cause
 		}
-		b.WriteString("\nWant " + w.ID + " — retry with /addalbum or inspect with /want.")
+		return line + " Retry with /addalbum."
 	case stateNeedsDecision:
-		b.WriteString("Needs a manual decision — run `kat decisions` / `kat decide <token>`; token: " + w.DecisionToken)
-	case stateDownloading:
-		b.WriteString(w.Label() + ": " + w.State)
-		if len(w.Enqueued) > 0 {
-			fmt.Fprintf(&b, " (%d/%d)", w.Downloaded, len(w.Enqueued))
+		if w.DecisionToken == "" {
+			return "Needs a manual decision."
 		}
+		return "Needs a manual decision. Token: `" + w.DecisionToken + "`"
+	case stateDownloading:
+		line := w.Label() + ": downloading"
+		if len(w.Enqueued) > 0 {
+			line += fmt.Sprintf(" (%d/%d)", w.Downloaded, len(w.Enqueued))
+		}
+		return line
 	default:
-		b.WriteString(w.Label() + ": " + w.State)
+		return w.Label() + ": " + stateLabel(w.State)
 	}
-	if tail := notesTail(w.Notes, notesTailSize); tail != "" {
-		b.WriteString("\n" + tail)
-	}
-	if w.Error != "" && w.State != stateFailed {
-		b.WriteString("\nerror: " + w.Error)
-	}
-	return b.String()
 }
 
 // timeoutLine closes the poll when the interaction token is about to expire.
 func timeoutLine(wantID string) string {
-	return "Still in progress after 14m — check /wants or inspect with /want id:" + wantID
-}
-
-func notesTail(notes []string, n int) string {
-	if len(notes) > n {
-		notes = notes[len(notes)-n:]
-	}
-	lines := make([]string, 0, len(notes))
-	for _, note := range notes {
-		lines = append(lines, "• "+note)
-	}
-	return strings.Join(lines, "\n")
+	return "Still working after 14m. Check /want id:" + wantID + "."
 }
 
 // listText renders the /wants listing.
@@ -81,12 +111,15 @@ func listText(wants []Want) string {
 	}
 	lines := make([]string, 0, listLineLimit)
 	for _, w := range wants {
-		lines = append(lines, fmt.Sprintf("%s %s %s", w.ID, w.State, w.Label()))
+		lines = append(lines, fmt.Sprintf("%s %s %s", w.ID, stateLabel(w.State), truncate(w.Label(), listLabelLimit)))
 	}
+	var text string
 	if len(lines) > listLineLimit {
-		return strings.Join(lines[:listLineLimit], "\n") + fmt.Sprintf("\n…and %d more", len(wants)-listLineLimit)
+		text = strings.Join(lines[:listLineLimit], "\n") + fmt.Sprintf("\n…and %d more", len(wants)-listLineLimit)
+	} else {
+		text = strings.Join(lines, "\n")
 	}
-	return strings.Join(lines, "\n")
+	return clip(text, messageLimit)
 }
 
 // wantText renders the /want detail view.
@@ -96,25 +129,18 @@ func wantText(w Want) string {
 	if w.Year != 0 {
 		fmt.Fprintf(&b, " (%d)", w.Year)
 	}
-	fmt.Fprintf(&b, "\nid: %s\nstate: %s", w.ID, w.State)
+	fmt.Fprintf(&b, "\nstate: %s", stateLabel(w.State))
+	fmt.Fprintf(&b, "\nid: %s", w.ID)
 	if w.AlbumID != "" {
 		fmt.Fprintf(&b, "\nalbum: %s", w.AlbumID)
 	}
 	if w.Error != "" {
-		fmt.Fprintf(&b, "\nerror: %s", w.Error)
+		fmt.Fprintf(&b, "\nerror: %s", clip(w.Error, wantErrorLimit))
 	}
 	if w.DecisionToken != "" {
 		fmt.Fprintf(&b, "\ntoken: %s", w.DecisionToken)
 	}
-	notes := w.Notes
-	if len(notes) > wantNoteLimit {
-		fmt.Fprintf(&b, "\n…%d earlier notes", len(notes)-wantNoteLimit)
-		notes = notes[len(notes)-wantNoteLimit:]
-	}
-	for _, note := range notes {
-		fmt.Fprintf(&b, "\n• %s", note)
-	}
-	return b.String()
+	return clip(b.String(), messageLimit)
 }
 
 // queuedLine renders the pick confirmation before the want id exists.

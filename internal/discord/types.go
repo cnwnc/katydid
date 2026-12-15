@@ -30,6 +30,8 @@ type Want struct {
 	Downloaded    int        `json:"downloaded,omitempty"`
 	ReleaseArtist string     `json:"release_artist,omitempty"`
 	ReleaseTitle  string     `json:"release_title,omitempty"`
+	ReleaseID     string     `json:"release_id,omitempty"`
+	GroupID       string     `json:"group_id,omitempty"`
 }
 
 // Label names the want for display: the musicbrainz names once fetchd

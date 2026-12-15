@@ -41,10 +41,12 @@ type Bot struct {
 	guildID   string
 	cmds      []*discordgo.ApplicationCommand
 
+	log       *logger
 	mu        sync.Mutex
 	pending   map[string]addSpec            // followup message id -> original command spec
 	polls     map[string]context.CancelFunc // interaction token -> poll cancel
 	processed map[string]bool               // component message ids already consumed
+	inflight  map[string]bool               // component message ids with an add in flight
 	root      context.Context
 	cancel    context.CancelFunc
 }
@@ -58,9 +60,11 @@ func NewBot(katyd *Katyd, fetchd *Fetchd, navidrome Navidrome, cfg Config) *Bot 
 		appID:     cfg.AppID,
 		guildID:   cfg.GuildID,
 		cmds:      commands(),
+		log:       newLogger(os.Stderr),
 		pending:   map[string]addSpec{},
 		polls:     map[string]context.CancelFunc{},
 		processed: map[string]bool{},
+		inflight:  map[string]bool{},
 		root:      ctx,
 		cancel:    cancel,
 	}
@@ -73,17 +77,17 @@ func (b *Bot) Close() { b.cancel() }
 func (b *Bot) OnReady(s *discordgo.Session, _ *discordgo.Ready) {
 	cmds, err := s.ApplicationCommandBulkOverwrite(b.appID, b.guildID, b.cmds)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: register commands: %v\n", err)
+		b.log.Printf("register commands: %v", err)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "katy-discordd: registered %d commands %s\n", len(cmds), ScopeLabel(b.guildID))
+	b.log.Printf("registered %d commands %s", len(cmds), ScopeLabel(b.guildID))
 }
 
 // OnInteraction dispatches slash commands and component clicks.
 func (b *Bot) OnInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(os.Stderr, "katy-discordd: interaction panic: %v\n", r)
+			b.log.Printf("interaction panic: %v", r)
 		}
 	}()
 	switch i.Type {
@@ -105,18 +109,18 @@ func (b *Bot) onCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	case "want":
 		b.onWant(s, i, parseWantSpec(data))
 	default:
-		fmt.Fprintf(os.Stderr, "katy-discordd: unknown command %q\n", data.Name)
+		b.log.Printf("unknown command %q", data.Name)
 	}
 }
 
 func (b *Bot) onAddAlbum(s *discordgo.Session, i *discordgo.InteractionCreate, spec addSpec) {
 	if spec.Artist == "" || spec.Album == "" {
 		b.deferRespond(s, i, spec.Ephemeral)
-		b.editOriginal(s, i.Interaction, "artist and album are required")
+		b.editOriginal(s, i.Interaction, "Artist and album are required.")
 		return
 	}
 	if err := b.deferRespond(s, i, spec.Ephemeral); err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: defer addalbum: %v\n", err)
+		b.log.Printf("defer addalbum: %v", err)
 		return
 	}
 	candidates, auto, err := b.katyd.Resolve(Query{
@@ -127,7 +131,8 @@ func (b *Bot) onAddAlbum(s *discordgo.Session, i *discordgo.InteractionCreate, s
 		Limit:  defaultMenuSize,
 	})
 	if err != nil {
-		b.editOriginal(s, i.Interaction, err.Error())
+		b.log.Printf("resolve %s - %s: %v", spec.Artist, spec.Album, err)
+		b.editOriginal(s, i.Interaction, "Could not search for that album. Try again later.")
 		return
 	}
 	spec.Candidates = candidates
@@ -156,7 +161,7 @@ func (b *Bot) followSingle(s *discordgo.Session, i *discordgo.InteractionCreate,
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: addalbum followup: %v\n", err)
+		b.log.Printf("addalbum followup: %v", err)
 		return
 	}
 	b.trackPending(msg.ID, spec)
@@ -171,7 +176,7 @@ func (b *Bot) followMenu(s *discordgo.Session, i *discordgo.InteractionCreate, s
 		Components:      menuComponents(candidates, limit),
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: addalbum followup: %v\n", err)
+		b.log.Printf("addalbum followup: %v", err)
 		return
 	}
 	b.trackPending(msg.ID, spec)
@@ -189,12 +194,13 @@ func menuComponents(candidates []Candidate, limit int) []discordgo.MessageCompon
 
 func (b *Bot) onWants(s *discordgo.Session, i *discordgo.InteractionCreate, ephemeral bool) {
 	if err := b.deferRespond(s, i, ephemeral); err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: defer wants: %v\n", err)
+		b.log.Printf("defer wants: %v", err)
 		return
 	}
 	wants, err := b.fetchd.Wants()
 	if err != nil {
-		b.editOriginal(s, i.Interaction, err.Error())
+		b.log.Printf("list wants: %v", err)
+		b.editOriginal(s, i.Interaction, "Could not load the want list. Try again later.")
 		return
 	}
 	b.editOriginal(s, i.Interaction, listText(wants))
@@ -202,16 +208,21 @@ func (b *Bot) onWants(s *discordgo.Session, i *discordgo.InteractionCreate, ephe
 
 func (b *Bot) onWant(s *discordgo.Session, i *discordgo.InteractionCreate, spec wantSpec) {
 	if err := b.deferRespond(s, i, spec.Ephemeral); err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: defer want: %v\n", err)
+		b.log.Printf("defer want: %v", err)
 		return
 	}
 	if spec.ID == "" {
-		b.editOriginal(s, i.Interaction, "want id is required")
+		b.editOriginal(s, i.Interaction, "Want id is required.")
 		return
 	}
 	w, err := b.fetchd.Want(spec.ID)
 	if err != nil {
-		b.editOriginal(s, i.Interaction, err.Error())
+		b.log.Printf("get want %s: %v", spec.ID, err)
+		if isNotFound(err) {
+			b.editOriginal(s, i.Interaction, "No want with id "+spec.ID+".")
+		} else {
+			b.editOriginal(s, i.Interaction, "Could not load want "+spec.ID+". Try again later.")
+		}
 		return
 	}
 	b.editOriginal(s, i.Interaction, wantText(w))
@@ -222,18 +233,26 @@ func (b *Bot) onComponent(s *discordgo.Session, i *discordgo.InteractionCreate) 
 	act := parseAction(data.CustomID, data.Values)
 	switch act.kind {
 	case actionCancel:
-		b.consume(i.Message.ID)
+		b.consume(componentMessageID(i))
 		b.updateMessage(s, i, "Cancelled.", nil)
 	case actionExpand:
 		b.onExpand(s, i)
 	case actionAdd, actionPick:
-		if b.consume(i.Message.ID) {
+		if !b.beginClick(componentMessageID(i)) {
 			b.updateMessage(s, i, "Already handled.", nil)
 			return
 		}
+		defer b.endInflight(componentMessageID(i))
 		b.onPick(s, i, act.value)
+	case actionRetry:
+		if !b.beginClick(componentMessageID(i)) {
+			b.updateMessage(s, i, "Already handled.", nil)
+			return
+		}
+		defer b.endInflight(componentMessageID(i))
+		b.onRetry(s, i, act.value)
 	default:
-		fmt.Fprintf(os.Stderr, "katy-discordd: unknown component %q\n", data.CustomID)
+		b.log.Printf("unknown component %q", data.CustomID)
 	}
 }
 
@@ -244,7 +263,7 @@ func (b *Bot) onExpand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		spec = parseChoicesSpec(messageText(i.Message))
 	}
 	if spec.Artist == "" || spec.Album == "" {
-		b.updateMessage(s, i, "This prompt expired — run /addalbum again.", nil)
+		b.updateMessage(s, i, "This prompt expired. Run /addalbum again.", nil)
 		return
 	}
 	candidates, _, err := b.katyd.Resolve(Query{
@@ -255,7 +274,8 @@ func (b *Bot) onExpand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		Limit:  maxMenuSize,
 	})
 	if err != nil {
-		b.updateMessage(s, i, err.Error(), nil)
+		b.log.Printf("resolve %s - %s: %v", spec.Artist, spec.Album, err)
+		b.updateMessage(s, i, "Could not load more matches. Try again later.", nil)
 		return
 	}
 	spec.Candidates = candidates
@@ -266,21 +286,18 @@ func (b *Bot) onExpand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 // onPick queues the picked release group and starts the poll loop.
 func (b *Bot) onPick(s *discordgo.Session, i *discordgo.InteractionCreate, releaseID string) {
 	if releaseID == "" {
-		b.updateMessage(s, i, "Empty selection.", nil)
+		b.updateMessage(s, i, "No release selected.", nil)
 		return
 	}
-	spec, ok := b.pendingFor(i.Message.ID)
+	spec, ok := b.pendingFor(componentMessageID(i))
 	if !ok {
 		spec = fallbackSpec(i)
 	}
 	if spec.Artist == "" || spec.Album == "" {
-		b.updateMessage(s, i, "This prompt expired — run /addalbum again.", nil)
+		b.updateMessage(s, i, "This prompt expired. Run /addalbum again.", nil)
 		return
 	}
-	var label string
-	if i.Message != nil {
-		label = parseMatchLabel(messageText(i.Message))
-	}
+	label := pickLabel(spec, releaseID, i.Message)
 	b.updateMessage(s, i, queuedLine(spec, label), nil)
 
 	add := AddWant{Artist: spec.Artist, Album: spec.Album, Year: spec.Year, Group: releaseID}
@@ -292,10 +309,44 @@ func (b *Bot) onPick(s *discordgo.Session, i *discordgo.InteractionCreate, relea
 	}
 	want, err := b.fetchd.Add(add)
 	if err != nil {
-		b.updateWebhook(s, i.Interaction.Token, componentMessageID(i), err.Error())
+		b.log.Printf("add want %s: %v", label, err)
+		b.updateWebhookComponents(s, i.Interaction.Token, componentMessageID(i),
+			"Could not queue "+label+". Try again.", retryCancelComponents(customAdd+releaseID))
 		return
 	}
+	b.consume(componentMessageID(i))
 	b.updateWebhook(s, i.Interaction.Token, componentMessageID(i), statusLine(want))
+	b.startPoll(s, i.Interaction.Token, want)
+}
+
+// onRetry re-queues a failed want from its retry button.
+func (b *Bot) onRetry(s *discordgo.Session, i *discordgo.InteractionCreate, wantID string) {
+	w, err := b.fetchd.Want(wantID)
+	if err != nil {
+		b.log.Printf("retry want %s: %v", wantID, err)
+		b.updateMessage(s, i, "This want is no longer available. Run /addalbum again.", nil)
+		return
+	}
+	add := AddWant{
+		Artist:        w.Artist,
+		Album:         w.Album,
+		Year:          w.Year,
+		ReleaseArtist: w.ReleaseArtist,
+		ReleaseTitle:  w.ReleaseTitle,
+	}
+	if w.ReleaseID != "" {
+		add.MBID = w.ReleaseID
+	} else {
+		add.Group = w.GroupID
+	}
+	want, err := b.fetchd.Add(add)
+	if err != nil {
+		b.log.Printf("retry add %s: %v", w.Label(), err)
+		b.updateMessage(s, i, "Could not queue "+w.Label()+". Try again.", retryComponents(customRetry+wantID))
+		return
+	}
+	b.consume(componentMessageID(i))
+	b.updateMessage(s, i, statusLine(want), nil)
 	b.startPoll(s, i.Interaction.Token, want)
 }
 
@@ -310,28 +361,52 @@ func (b *Bot) poll(s *discordgo.Session, ctx context.Context, token, wantID stri
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	last := ""
+	fetchErrors := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-deadline.C:
-			b.updateWebhook(s, token, "@original", timeoutLine(wantID))
+			if err := b.updateWebhook(s, token, "@original", timeoutLine(wantID)); err != nil {
+				b.log.Note("edit:"+wantID, "poll edit %s: %v", wantID, err)
+			}
 			return
 		case <-ticker.C:
 		}
 		w, err := b.fetchd.Want(wantID)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "katy-discordd: poll want %s: %v\n", wantID, err)
+			b.log.Note("poll:"+wantID, "poll want %s: %v", wantID, err)
+			fetchErrors++
+			if fetchErrors == 3 {
+				if err := b.updateWebhook(s, token, "@original", "Status unavailable, retrying…"); err != nil {
+					b.log.Note("edit:"+wantID, "poll edit %s: %v", wantID, err)
+				}
+			}
 			continue
+		}
+		if fetchErrors > 0 {
+			b.log.Resolve("poll:"+wantID, "poll want %s: recovered", wantID)
+			fetchErrors = 0
+			last = ""
 		}
 		sharing := w.State == stateImported && b.navidrome != nil
 		line := statusLine(w)
 		if sharing {
 			line += "\nNavidrome: (pending)"
 		}
-		if line != last {
-			if err := b.updateWebhook(s, token, "@original", line); err != nil {
-				fmt.Fprintf(os.Stderr, "katy-discordd: poll edit %s: %v\n", wantID, err)
+		var components []discordgo.MessageComponent
+		if w.State == stateFailed {
+			components = retryComponents(customRetry + wantID)
+		}
+		if line != last || len(components) > 0 {
+			var editErr error
+			if components != nil {
+				editErr = b.updateWebhookComponents(s, token, "@original", line, components)
+			} else {
+				editErr = b.updateWebhook(s, token, "@original", line)
+			}
+			if editErr != nil {
+				b.log.Note("edit:"+wantID, "poll edit %s: %v", wantID, editErr)
 			} else {
 				last = line
 			}
@@ -351,15 +426,15 @@ func (b *Bot) poll(s *discordgo.Session, ctx context.Context, token, wantID stri
 func (b *Bot) shareInto(s *discordgo.Session, token string, w Want, expires time.Time) {
 	ctx, cancel := context.WithDeadline(b.root, minTime(time.Now().Add(shareBudget), expires))
 	defer cancel()
-	artist, album, releaseID := importedIdentity(b.katyd, w)
+	artist, album, releaseID := importedIdentity(b.katyd, w, b.log)
 	url, err := b.navidrome.RefreshAndShare(ctx, artist, album, releaseID)
 	result := "Navidrome: " + url
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: navidrome share %s: %v\n", w.ID, err)
-		result = "Navidrome: failed, " + err.Error()
+		b.log.Note("share:"+w.ID, "navidrome share %s: %v", w.ID, err)
+		result = "Navidrome: share link failed."
 	}
 	if err := b.updateWebhook(s, token, "@original", statusLine(w)+"\n"+result); err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: share edit %s: %v\n", w.ID, err)
+		b.log.Note("share-edit:"+w.ID, "share edit %s: %v", w.ID, err)
 	}
 }
 
@@ -371,14 +446,16 @@ type albumLookup interface {
 // importedIdentity names the album as imported: the want carries the
 // user's typed specifier (typos and all), the library carries what
 // musicbrainz resolved. The typed names are only a fallback.
-func importedIdentity(k albumLookup, w Want) (artist, album, releaseID string) {
+func importedIdentity(k albumLookup, w Want, logs ...*logger) (artist, album, releaseID string) {
 	artist, album = w.Artist, w.Album
 	if w.AlbumID == "" {
 		return artist, album, ""
 	}
 	imported, err := k.Album(w.AlbumID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: lookup imported album %s: %v\n", w.AlbumID, err)
+		if len(logs) > 0 && logs[0] != nil {
+			logs[0].Printf("lookup imported album %s: %v", w.AlbumID, err)
+		}
 		return artist, album, ""
 	}
 	if imported.Meta.AlbumArtist != "" {
@@ -417,7 +494,7 @@ func (b *Bot) untrack(token string) {
 
 func (b *Bot) trackPending(messageID string, spec addSpec) {
 	b.mu.Lock()
-	defer capMap(b.pending, mapCap)
+	capMap(b.pending, mapCap)
 	b.pending[messageID] = spec
 	b.mu.Unlock()
 }
@@ -432,14 +509,33 @@ func (b *Bot) pendingFor(messageID string) (addSpec, bool) {
 // consume marks a component message handled and reports a double click.
 func (b *Bot) consume(messageID string) bool {
 	b.mu.Lock()
-	defer capMap(b.processed, mapCap)
 	defer b.mu.Unlock()
 	if b.processed[messageID] {
 		return true
 	}
+	capMap(b.processed, mapCap)
 	b.processed[messageID] = true
 	delete(b.pending, messageID)
 	return false
+}
+
+// beginClick reports whether a component message is free to handle and
+// marks it in flight. It returns false for handled or in-flight messages.
+func (b *Bot) beginClick(messageID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.processed[messageID] || b.inflight[messageID] {
+		return false
+	}
+	capMap(b.inflight, mapCap)
+	b.inflight[messageID] = true
+	return true
+}
+
+func (b *Bot) endInflight(messageID string) {
+	b.mu.Lock()
+	delete(b.inflight, messageID)
+	b.mu.Unlock()
 }
 
 func capMap[V any](m map[string]V, cap int) {
@@ -459,6 +555,7 @@ func (b *Bot) deferRespond(s *discordgo.Session, i *discordgo.InteractionCreate,
 
 // updateMessage answers a component interaction by editing its host message.
 func (b *Bot) updateMessage(s *discordgo.Session, i *discordgo.InteractionCreate, text string, components []discordgo.MessageComponent) {
+	text = clip(text, messageLimit)
 	if components == nil {
 		components = []discordgo.MessageComponent{}
 	}
@@ -471,17 +568,26 @@ func (b *Bot) updateMessage(s *discordgo.Session, i *discordgo.InteractionCreate
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: update component message: %v\n", err)
+		b.log.Printf("update component message: %v", err)
 	}
 }
 
 // updateWebhook patches a webhook message (@original or a followup) by token.
 func (b *Bot) updateWebhook(s *discordgo.Session, token, messageID, text string) error {
+	return b.updateWebhookComponents(s, token, messageID, text, nil)
+}
+
+// updateWebhookComponents patches a webhook message and its components.
+func (b *Bot) updateWebhookComponents(s *discordgo.Session, token, messageID, text string, components []discordgo.MessageComponent) error {
 	text = clip(text, messageLimit)
-	_, err := s.WebhookMessageEdit(b.appID, token, messageID, &discordgo.WebhookEdit{
+	edit := &discordgo.WebhookEdit{
 		Content:         &text,
 		AllowedMentions: noMentions(),
-	})
+	}
+	if components != nil {
+		edit.Components = &components
+	}
+	_, err := s.WebhookMessageEdit(b.appID, token, messageID, edit)
 	return err
 }
 
@@ -491,7 +597,7 @@ func (b *Bot) editOriginal(s *discordgo.Session, i *discordgo.Interaction, text 
 		Content:         &text,
 		AllowedMentions: noMentions(),
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "katy-discordd: edit response: %v\n", err)
+		b.log.Printf("edit response: %v", err)
 	}
 }
 
@@ -519,6 +625,44 @@ func componentMessageID(i *discordgo.InteractionCreate) string {
 		return i.Message.ID
 	}
 	return "@original"
+}
+
+func isNotFound(err error) bool {
+	s := err.Error()
+	return strings.HasPrefix(s, "404 ") || strings.Contains(s, " 404 ")
+}
+
+// pickLabel names the queued release for user-facing text.
+func pickLabel(spec addSpec, releaseID string, m *discordgo.Message) string {
+	if c, ok := candidateFor(spec, releaseID); ok && c.Artist != "" && c.Title != "" {
+		return c.Artist + " - " + c.Title
+	}
+	if m != nil && strings.HasPrefix(m.Content, singlePrefix) {
+		if label := parseMatchLabel(m.Content); label != "" {
+			return label
+		}
+	}
+	if spec.Artist != "" || spec.Album != "" {
+		return spec.Artist + " - " + spec.Album
+	}
+	return releaseID
+}
+
+func retryComponents(customID string) []discordgo.MessageComponent {
+	return []discordgo.MessageComponent{
+		discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+			discordgo.Button{Label: retryButtonLabel, Style: discordgo.PrimaryButton, CustomID: customID},
+		}},
+	}
+}
+
+func retryCancelComponents(customID string) []discordgo.MessageComponent {
+	return []discordgo.MessageComponent{
+		discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+			discordgo.Button{Label: retryButtonLabel, Style: discordgo.PrimaryButton, CustomID: customID},
+			discordgo.Button{Label: cancelButtonLabel, Style: discordgo.SecondaryButton, CustomID: customCancel},
+		}},
+	}
 }
 
 // ScopeLabel names where commands register: one guild (instant) or
@@ -568,7 +712,7 @@ func (b *Bot) logRequest(i *discordgo.InteractionCreate, what string) {
 	if user != nil && user.Username != "" {
 		name = user.Username
 	}
-	fmt.Fprintf(os.Stderr, "katy-discordd: %s %s requested by %s (channel %s)\n", what, requestArgs(i), name, i.ChannelID)
+	b.log.Printf("%s %s requested by %s (channel %s)", what, requestArgs(i), name, i.ChannelID)
 }
 
 // requestArgs summarizes the command arguments for the log line.
