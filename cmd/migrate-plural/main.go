@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"doppel.moe/katydid/internal/sidecar"
 )
@@ -75,13 +76,5 @@ func findPluralAlbums(root string) ([]string, error) {
 }
 
 func hasPluralCredits(album *sidecar.Album) bool {
-	if len(album.AlbumArtists) > 1 {
-		return true
-	}
-	for _, track := range album.Tracks {
-		if len(track.Artists) > 1 {
-			return true
-		}
-	}
-	return false
+	return len(album.AlbumArtists) > 1 || strings.EqualFold(strings.TrimSpace(album.AlbumArtist), "Various Artists")
 }
