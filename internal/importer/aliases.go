@@ -272,3 +272,7 @@ func prepareAliasParent(root, rel string, create, missingOK bool) error {
 	}
 	return nil
 }
+
+func sameLinkTarget(link, want string) bool {
+	return filepath.Clean(link) == filepath.Clean(filepath.FromSlash(want))
+}
