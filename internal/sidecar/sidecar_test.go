@@ -22,6 +22,15 @@ func TestRoundTrip(t *testing.T) {
 			Origin:   Origin{Path: "/srv/data/music-archive"},
 		},
 		TagState: &TagState{Policy: "default", Applied: time.Date(2026, 9, 24, 7, 0, 5, 0, time.UTC), StateHash: "sha256:abc"},
+		Filing: &Filing{
+			Kind:       "canonical",
+			ArtistID:   "artist-1",
+			ArtistName: "Gaza",
+			Reason:     "primary artist",
+			Aliases: []Alias{
+				{ArtistID: "artist-2", ArtistName: "Gaza", Path: "Compilations/Gaza", Target: "../Gaza/2012 - No Absolutes in Human Suffering"},
+			},
+		},
 		Tracks: []Track{
 			{File: "01 - Mostly Hair and Bones Now.flac", Title: "Mostly Hair and Bones Now", Track: 1, LengthSeconds: 155},
 			{File: "02 - This We Celebrate.flac", Title: "This We Celebrate", Track: 2, Disc: 2, LengthSeconds: 201},
@@ -48,8 +57,45 @@ func TestRoundTrip(t *testing.T) {
 	if out.TagState == nil || out.TagState.StateHash != "sha256:abc" {
 		t.Errorf("tag state: got %+v", out.TagState)
 	}
+	if out.Schema != Schema {
+		t.Errorf("schema: got %d, want %d", out.Schema, Schema)
+	}
+	if out.Filing == nil || out.Filing.Kind != "canonical" || out.Filing.ArtistID != "artist-1" || out.Filing.ArtistName != "Gaza" || out.Filing.Reason != "primary artist" {
+		t.Errorf("filing: got %+v", out.Filing)
+	}
+	if out.Filing != nil && (len(out.Filing.Aliases) != 1 || out.Filing.Aliases[0] != in.Filing.Aliases[0]) {
+		t.Errorf("filing aliases: got %+v", out.Filing.Aliases)
+	}
 	if !out.Provenance.Imported.Equal(in.Provenance.Imported) {
 		t.Errorf("imported: got %v, want %v", out.Provenance.Imported, in.Provenance.Imported)
+	}
+}
+
+func TestLoadSchema1(t *testing.T) {
+	dir := t.TempDir()
+	body := "schema: 1\nalbum: x\nalbumartist: y\nyear: 2008\ntracks:\n  - {file: a.flac, title: a, track: 1}\n"
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(body), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	album, err := Load(dir)
+	if err != nil {
+		t.Fatalf("load schema 1: %v", err)
+	}
+	if album.Schema != 1 {
+		t.Errorf("schema: got %d, want 1", album.Schema)
+	}
+	if album.Filing != nil {
+		t.Errorf("filing: got %+v, want nil", album.Filing)
+	}
+	if err := Save(dir, album); err != nil {
+		t.Fatalf("save schema 1: %v", err)
+	}
+	upgraded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if upgraded.Schema != Schema {
+		t.Errorf("upgraded schema: got %d, want %d", upgraded.Schema, Schema)
 	}
 }
 

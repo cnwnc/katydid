@@ -187,11 +187,27 @@ var fieldPattern = regexp.MustCompile(`\{([a-z]+)(?::(\d+)d)?\}`)
 // PlanDir renders the album directory path (one or two components) from the
 // dir template. Every dynamic component passes through safe.Name.
 func PlanDir(p Policy, albumArtist, album string, year int) (string, error) {
-	return render(p.Dir, map[string]string{
+	return PlanDirNamespaced(p, nil, albumArtist, album, year)
+}
+
+// PlanDirNamespaced renders the album directory path under a namespace of path
+// components placed before the policy-rendered path. Each namespace component
+// passes through safe.Name.
+func PlanDirNamespaced(p Policy, namespace []string, albumArtist, album string, year int) (string, error) {
+	path, err := render(p.Dir, map[string]string{
 		"albumartist": safe.Name(albumArtist, "Unknown Artist"),
 		"album":       safe.Name(album, "Unknown Album"),
 		"year":        strconv.Itoa(year),
 	})
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(namespace)+1)
+	for _, component := range namespace {
+		parts = append(parts, safe.Name(component, "Unknown"))
+	}
+	parts = append(parts, path)
+	return filepath.Join(parts...), nil
 }
 
 // PlanFilename renders one track file name from the file template. When the

@@ -79,7 +79,7 @@ func albumDirs(root string) ([]albumDir, error) {
 			}
 			return nil
 		}
-		if !audioExtensions[strings.ToLower(filepath.Ext(entry.Name()))] {
+		if !entry.Type().IsRegular() || !audioExtensions[strings.ToLower(filepath.Ext(entry.Name()))] {
 			return nil
 		}
 		abs := filepath.Dir(path)
@@ -227,7 +227,7 @@ func (ix *Index) RescanDir(rel string) error {
 			}
 			return nil
 		}
-		if !IsAudio(entry.Name()) || filepath.Dir(path) != abs {
+		if !entry.Type().IsRegular() || !IsAudio(entry.Name()) || filepath.Dir(path) != abs {
 			return nil
 		}
 		files = append(files, entry.Name())

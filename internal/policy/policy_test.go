@@ -160,6 +160,41 @@ func TestPlanDir(t *testing.T) {
 	}
 }
 
+func TestPlanDirNamespaced(t *testing.T) {
+	p := defaultPolicy(t)
+	dir, err := PlanDirNamespaced(p, []string{"[katydid] Plural"}, "[katydid] Collaborations", "Album", 2008)
+	if err != nil {
+		t.Fatalf("plan namespaced dir: %v", err)
+	}
+	want := filepath.Join("[katydid] Plural", "[katydid] Collaborations", "2008 - Album")
+	if dir != want {
+		t.Errorf("namespaced dir: got %q, want %q", dir, want)
+	}
+
+	plain, err := PlanDirNamespaced(p, []string{"AC/DC"}, "AC/DC", "A/B", 2008)
+	if err != nil {
+		t.Fatalf("plan sanitized namespaced dir: %v", err)
+	}
+	want = filepath.Join("AC-DC", "AC-DC", "2008 - A-B")
+	if plain != want {
+		t.Errorf("sanitized namespaced dir: got %q, want %q", plain, want)
+	}
+
+	for _, namespace := range [][]string{nil, {}} {
+		got, err := PlanDirNamespaced(p, namespace, "Aphex Twin", "Drukqs", 2001)
+		if err != nil {
+			t.Fatalf("plan empty namespace: %v", err)
+		}
+		base, err := PlanDir(p, "Aphex Twin", "Drukqs", 2001)
+		if err != nil {
+			t.Fatalf("plan dir: %v", err)
+		}
+		if got != base {
+			t.Errorf("empty namespace: got %q, want %q", got, base)
+		}
+	}
+}
+
 func TestLoadDefaultsWhenMissing(t *testing.T) {
 	cfg, err := Load(t.TempDir())
 	if err != nil {

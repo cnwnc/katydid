@@ -680,19 +680,31 @@ func (m *Manager) publish(req Request, release *mb.Release, files []sourceFile, 
 	}
 	albumTitle := release.Title
 
-	dir, err := policy.PlanDir(pol, albumArtist, albumTitle, year)
+	plan := planFiling(release, albumArtist)
+	dir, aliasPlans, err := planAlbumDirs(pol, plan, albumTitle, year)
 	if err != nil {
 		return "", nil, err
 	}
 	albumID = dir
 	target := filepath.Join(root, albumID)
 
-	if _, err := os.Stat(target); err == nil && !req.Replace {
+	targetInfo, targetErr := os.Lstat(target)
+	if targetErr == nil && !req.Replace {
 		return "", nil, fmt.Errorf("%w: %s (use replace to overwrite)", ErrTargetExists, albumID)
 	}
+	if targetErr != nil && !errors.Is(targetErr, os.ErrNotExist) {
+		return "", nil, fmt.Errorf("inspect target album directory: %w", targetErr)
+	}
 	replaced := false
-	if _, err := os.Stat(target); err == nil {
+	previousAliases := []sidecar.Alias{}
+	if targetErr == nil {
+		if targetInfo.Mode()&os.ModeSymlink != 0 || !targetInfo.IsDir() {
+			return "", nil, fmt.Errorf("refusing to replace non-directory album target %s", albumID)
+		}
 		replaced = true
+		if old, err := sidecar.Load(target); err == nil && old.Filing != nil {
+			previousAliases = append(previousAliases, old.Filing.Aliases...)
+		}
 	}
 
 	stage := filepath.Join(root, ".staging", fmt.Sprintf("%d-%s", time.Now().UnixNano(), safe.Name(albumTitle, "album")))
@@ -762,6 +774,12 @@ func (m *Manager) publish(req Request, release *mb.Release, files []sourceFile, 
 		sc.MusicBrainz.ReleaseGroupID = release.ReleaseGroup.ID
 	}
 	sc.MusicBrainz.Date = release.Date
+	sc.Filing = &sidecar.Filing{
+		Kind:       string(plan.Kind),
+		ArtistID:   plan.Artist.ID,
+		ArtistName: plan.Artist.Name,
+		Reason:     plan.Reason,
+	}
 	sc.Label = firstLabel(release)
 	sc.CatalogNumber = firstCatalogNumber(release)
 	sc.AlbumArtists = distinctOr(mb.CreditList(release.ArtistCredit), []string{albumArtist})
@@ -792,8 +810,8 @@ func (m *Manager) publish(req Request, release *mb.Release, files []sourceFile, 
 		}
 		notes = append(notes, "previous album moved to .trash")
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", nil, err
+	if err := ensureAliasParent(root, albumID); err != nil {
+		return "", nil, fmt.Errorf("create canonical parent: %w", err)
 	}
 	if err := os.Rename(stage, target); err != nil {
 		if replaced {
@@ -802,6 +820,12 @@ func (m *Manager) publish(req Request, release *mb.Release, files []sourceFile, 
 			}
 		}
 		return "", nil, fmt.Errorf("publish %s: %w", target, err)
+	}
+	actualAliases, aliasNotes := reconcileAliasesWithResults(root, albumID, previousAliases, aliasPlans)
+	notes = append(notes, aliasNotes...)
+	sc.Filing.Aliases = actualAliases
+	if err := sidecar.Save(target, sc); err != nil {
+		notes = append(notes, fmt.Sprintf("save alias metadata: %v", err))
 	}
 	if err := m.index.RescanDir(albumID); err != nil {
 		return "", nil, fmt.Errorf("rescan %s after import: %w", albumID, err)

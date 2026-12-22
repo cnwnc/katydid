@@ -10,7 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const Schema = 1
+const Schema = 2
 
 const FileName = "album.yaml"
 
@@ -53,6 +53,21 @@ type TagState struct {
 	StateHash string    `yaml:"state-hash"`
 }
 
+type Filing struct {
+	Kind       string  `yaml:"kind"`
+	ArtistID   string  `yaml:"artist_id,omitempty"`
+	ArtistName string  `yaml:"artist_name,omitempty"`
+	Reason     string  `yaml:"reason,omitempty"`
+	Aliases    []Alias `yaml:"aliases,omitempty"`
+}
+
+type Alias struct {
+	ArtistID   string `yaml:"artist_id"`
+	ArtistName string `yaml:"artist_name"`
+	Path       string `yaml:"path"`
+	Target     string `yaml:"target"`
+}
+
 type Album struct {
 	Schema          int         `yaml:"schema"`
 	Album           string      `yaml:"album"`
@@ -69,6 +84,7 @@ type Album struct {
 	MusicBrainz     MusicBrainz `yaml:"musicbrainz"`
 	Provenance      Provenance  `yaml:"provenance"`
 	TagState        *TagState   `yaml:"tags,omitempty"`
+	Filing          *Filing     `yaml:"filing,omitempty"`
 	Tracks          []Track     `yaml:"tracks"`
 }
 

@@ -92,6 +92,7 @@ type ArtistCredit struct {
 	Name       string `json:"name"`
 	Joinphrase string `json:"joinphrase"`
 	Artist     struct {
+		ID       string `json:"id"`
 		Name     string `json:"name"`
 		SortName string `json:"sort-name"`
 	} `json:"artist"`

@@ -583,8 +583,9 @@ func TestImportVariousArtists(t *testing.T) {
 	if result.Status != statusImported {
 		t.Fatalf("status: %q (%+v)", result.Status, result)
 	}
-	if !strings.HasPrefix(result.AlbumID, "Various Artists/2003") {
-		t.Fatalf("album id: %q", result.AlbumID)
+	wantPrefix := filepath.Join("[katydid] Plural", "[katydid] Various Artists", "2003")
+	if !strings.HasPrefix(result.AlbumID, wantPrefix) {
+		t.Fatalf("album id: %q, want prefix %q", result.AlbumID, wantPrefix)
 	}
 	albumDir := filepath.Join(manager.index.Root(), result.AlbumID)
 

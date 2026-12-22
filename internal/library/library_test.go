@@ -190,6 +190,32 @@ func TestScanCorruptSidecarFailsLoud(t *testing.T) {
 	}
 }
 
+func TestScanIgnoresAlbumSymlinkWithAudioExtension(t *testing.T) {
+	root := writeLibrary(t)
+	alias := filepath.Join(root, "Miku", "[katydid] 2012 - album.mp3")
+	if err := os.MkdirAll(filepath.Dir(alias), 0o755); err != nil {
+		t.Fatalf("mkdir alias parent: %v", err)
+	}
+	target := filepath.Join("..", "Gaza", "2012 - No Absolutes in Human Suffering")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatalf("symlink album: %v", err)
+	}
+
+	ix := NewIndex(root)
+	if err := ix.Scan(); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if albums := ix.Albums(Query{}); len(albums) != 2 {
+		t.Fatalf("albums with directory symlink = %d, want 2", len(albums))
+	}
+	if err := ix.RescanDir("Gaza/2012 - No Absolutes in Human Suffering"); err != nil {
+		t.Fatalf("rescan canonical: %v", err)
+	}
+	if albums := ix.Albums(Query{}); len(albums) != 2 {
+		t.Fatalf("albums after canonical rescan = %d, want 2", len(albums))
+	}
+}
+
 func TestScanScratchIntegration(t *testing.T) {
 	if _, err := os.Stat(scratchRoot); err != nil {
 		t.Skip("scratch fixture not present")
