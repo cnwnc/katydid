@@ -3,6 +3,7 @@ package mb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -245,16 +246,49 @@ func TestThrottle(t *testing.T) {
 }
 
 func TestHTTPErrorFailsLoud(t *testing.T) {
+	const busy = `{"error": "The MusicBrainz web server is currently busy. Please try again later."}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "2")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("busy"))
+		w.Write([]byte(busy))
 	}))
 	t.Cleanup(server.Close)
 	client := newTestClient(server.URL, "")
+	client.SetMaxRetries(0)
 
 	_, err := client.SearchReleases(context.Background(), "artist:\"x\"")
 	if err == nil {
 		t.Fatalf("search against 503: got nil error, want failure")
+	}
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("error type: got %T, want *mb.HTTPError", err)
+	}
+	wantURL := server.URL + "/ws/2/release?query=" + url.QueryEscape("artist:\"x\"") + "&fmt=json&limit=50"
+	if httpErr.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status code: got %d, want %d", httpErr.StatusCode, http.StatusServiceUnavailable)
+	}
+	if httpErr.StatusText != "503 Service Unavailable" {
+		t.Errorf("status text: got %q, want %q", httpErr.StatusText, "503 Service Unavailable")
+	}
+	if httpErr.RequestURL != wantURL {
+		t.Errorf("request URL: got %q, want %q", httpErr.RequestURL, wantURL)
+	}
+	if httpErr.Body != busy {
+		t.Errorf("body: got %q, want %q", httpErr.Body, busy)
+	}
+	if httpErr.RetryAfter != 2*time.Second {
+		t.Errorf("Retry-After: got %s, want 2s", httpErr.RetryAfter)
+	}
+	if got, want := httpErr.Message(), "The MusicBrainz web server is currently busy. Please try again later."; got != want {
+		t.Errorf("message: got %q, want %q", got, want)
+	}
+	if got := (&HTTPError{Body: "busy"}).Message(); got != "busy" {
+		t.Errorf("raw message fallback: got %q, want %q", got, "busy")
+	}
+	oldShape := "get " + wantURL + ": status 503 Service Unavailable: " + busy
+	if !strings.Contains(err.Error(), oldShape) {
+		t.Errorf("Error() shape: got %q, want it to contain %q", err.Error(), oldShape)
 	}
 }
 
@@ -272,6 +306,10 @@ func TestRetryRecoversFrom503(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	client := newTestClient(server.URL, "")
+	var notices []RetryNotice
+	client.SetRetryNotify(func(n RetryNotice) {
+		notices = append(notices, n)
+	})
 
 	releases, err := client.SearchReleases(context.Background(), "artist:\"x\"")
 	if err != nil {
@@ -282,6 +320,20 @@ func TestRetryRecoversFrom503(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Errorf("calls = %d, want 3 (two 503s then success)", calls)
+	}
+	if len(notices) != 2 {
+		t.Fatalf("notices: got %d, want 2", len(notices))
+	}
+	for i, n := range notices {
+		if n.Retry != i+1 {
+			t.Errorf("notice %d: retry = %d, want %d", i, n.Retry, i+1)
+		}
+		if n.Wait <= 0 {
+			t.Errorf("notice %d: wait = %s, want > 0", i, n.Wait)
+		}
+		if n.Err == nil {
+			t.Errorf("notice %d: err = nil", i)
+		}
 	}
 }
 

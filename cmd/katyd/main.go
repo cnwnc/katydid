@@ -96,7 +96,11 @@ func newImporter(index *library.Index) *importer.Manager {
 		}
 	}
 	noCache := os.Getenv("KATYDID_MB_NOCACHE") != ""
-	return importer.New(index, mb.New(mbBase, cacheDir, noCache))
+	client := mb.New(mbBase, cacheDir, noCache)
+	client.SetRetryNotify(func(n mb.RetryNotice) {
+		fmt.Fprintf(os.Stderr, "katyd: musicbrainz request failed: %v; retry %d/%d in %s\n", n.Err, n.Retry, n.MaxRetries, n.Wait)
+	})
+	return importer.New(index, client)
 }
 
 func listen(socket string) (net.Listener, error) {

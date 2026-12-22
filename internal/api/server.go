@@ -10,6 +10,7 @@ import (
 	"doppel.moe/katydid/internal/library"
 	"doppel.moe/katydid/internal/llm"
 	"doppel.moe/katydid/internal/match"
+	"doppel.moe/katydid/internal/mb"
 )
 
 type Server struct {
@@ -36,6 +37,7 @@ type ScanResponse struct {
 
 type ErrorResponse struct {
 	Error string `json:"error"`
+	URL   string `json:"url,omitempty"`
 }
 
 func (s *Server) Handler() http.Handler {
@@ -274,6 +276,15 @@ func writeImportError(w http.ResponseWriter, err error) {
 	case errors.Is(err, importer.ErrNoDecision):
 		writeError(w, http.StatusNotFound, err.Error())
 	default:
+		var upstream *mb.HTTPError
+		if errors.As(err, &upstream) {
+			status := upstream.StatusCode
+			if status < 100 || status > 599 {
+				status = http.StatusInternalServerError
+			}
+			writeJSON(w, status, ErrorResponse{Error: upstream.Message(), URL: upstream.RequestURL})
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 	}
 }

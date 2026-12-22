@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"doppel.moe/katydid/internal/ansi"
+	"doppel.moe/katydid/internal/cli"
 	"doppel.moe/katydid/internal/importer"
 	"doppel.moe/katydid/internal/library"
 )
@@ -122,5 +123,25 @@ func TestRemapLine(t *testing.T) {
 	plain := "  01: \"01 Intro.flac\" -> 1 Intro"
 	if got := remapLine(table, table.Files[0]); got != plain {
 		t.Errorf("disabled: got %q, want %q", got, plain)
+	}
+}
+
+func TestFormatImportError(t *testing.T) {
+	prev := ansi.Enabled()
+	ansi.SetEnabled(false)
+	defer ansi.SetEnabled(prev)
+
+	err := &cli.RequestError{
+		Method:  "POST",
+		Path:    "/import",
+		Status:  "503 Service Unavailable",
+		Message: "The MusicBrainz web server is currently busy. Please try again later.",
+		URL:     "https://musicbrainz.org/ws/2/release?query=...",
+	}
+	want := "error: POST /import\n" +
+		`status 503 Service Unavailable: {"error": "The MusicBrainz web server is currently busy. Please try again later."}` + "\n" +
+		"https://musicbrainz.org/ws/2/release?query=..."
+	if got := formatImportError(err); got != want {
+		t.Errorf("import error format:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }

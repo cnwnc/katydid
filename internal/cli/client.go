@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,37 @@ import (
 type Client struct {
 	hc *http.Client
 }
+
+// RequestError describes a non-2xx response from the local API.
+type RequestError struct {
+	Method  string
+	Path    string
+	Status  string
+	Message string
+	Body    string
+	URL     string
+}
+
+func (e *RequestError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("%s %s: %s", e.Method, e.Path, e.Message)
+	}
+	return fmt.Sprintf("%s %s: status %s", e.Method, e.Path, e.Status)
+}
+
+// ErrorBody renders the error as a compact JSON object when a message is
+// available, otherwise it returns the raw response body.
+func (e *RequestError) ErrorBody() string {
+	if e.Message != "" {
+		quoted, err := json.Marshal(e.Message)
+		if err == nil {
+			return fmt.Sprintf(`{"error": %s}`, quoted)
+		}
+	}
+	return e.Body
+}
+
+const maxErrorBodyBytes = 1 << 20
 
 func Dial(socket string) *Client {
 	return &Client{hc: &http.Client{
@@ -138,11 +170,22 @@ func (c *Client) doWithBody(method, path string, body []byte, out any) error {
 
 	// any 2xx is success: fetchd answers 201 on POST /wants
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var errBody api.ErrorResponse
-		if err := json.NewDecoder(resp.Body).Decode(&errBody); err == nil && errBody.Error != "" {
-			return fmt.Errorf("%s %s: %s", method, path, errBody.Error)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		if err != nil {
+			return fmt.Errorf("%s %s: read response: %w", method, path, err)
 		}
-		return fmt.Errorf("%s %s: status %s", method, path, resp.Status)
+		reqErr := &RequestError{
+			Method: method,
+			Path:   path,
+			Status: resp.Status,
+			Body:   string(data),
+		}
+		var errBody api.ErrorResponse
+		if err := json.Unmarshal(data, &errBody); err == nil {
+			reqErr.Message = errBody.Error
+			reqErr.URL = errBody.URL
+		}
+		return reqErr
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 		return fmt.Errorf("%s %s: decode response: %w", method, path, err)

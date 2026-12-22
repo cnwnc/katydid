@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -137,12 +138,6 @@ func TestErrorShape(t *testing.T) {
 
 func startDaemonWithImport(t *testing.T) *cli.Client {
 	t.Helper()
-	root := t.TempDir()
-	index := library.NewIndex(root)
-	if err := index.Scan(); err != nil {
-		t.Fatalf("scan: %v", err)
-	}
-
 	release := mbtest.SyntheticRelease("rel-1", "rg-1", "Test Album", "Test Artist", "2001-10-01",
 		mb.ReleaseMedia{Position: 1, Format: "CD", TrackCount: 2, Tracks: []mb.ReleaseTrack{
 			mbtest.Track(1, "First Song"), mbtest.Track(2, "Second Song"),
@@ -166,6 +161,16 @@ func startDaemonWithImport(t *testing.T) *cli.Client {
 
 	mbClient := mb.New(server.URL, "", false)
 	mbClient.SetRequestInterval(time.Millisecond)
+	return startDaemonWithImporter(t, mbClient)
+}
+
+func startDaemonWithImporter(t *testing.T, mbClient *mb.Client) *cli.Client {
+	t.Helper()
+	root := t.TempDir()
+	index := library.NewIndex(root)
+	if err := index.Scan(); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
 	manager := importer.New(index, mbClient)
 
 	socket := filepath.Join(t.TempDir(), "test.sock")
@@ -213,5 +218,50 @@ func TestImportEndpointsOverSocket(t *testing.T) {
 	_, err = client.Decide("nope", importer.DecideInput{Pick: 1})
 	if err == nil || !strings.Contains(err.Error(), "no pending decision") {
 		t.Errorf("decide unknown token: got %v, want no-decision failure", err)
+	}
+}
+
+func TestImportUpstreamHTTPError(t *testing.T) {
+	const busy = "The MusicBrainz web server is currently busy. Please try again later."
+	mbServer := mbtest.Custom(t, func(r *http.Request) (string, int) {
+		return `{"error": "` + busy + `"}`, http.StatusServiceUnavailable
+	})
+	mbClient := mb.New(mbServer.URL, "", false)
+	mbClient.SetRequestInterval(time.Millisecond)
+	mbClient.SetMaxRetries(0)
+	client := startDaemonWithImporter(t, mbClient)
+
+	src := t.TempDir()
+	testaudio.MakeTracked(t, src, "01 - First Song.flac", "First Song", "Test Artist", "Test Album", 1, 1, 2001)
+
+	_, err := client.Import(importer.Request{Dir: src})
+	if err == nil {
+		t.Fatalf("import against busy MusicBrainz: got nil error, want failure")
+	}
+	var reqErr *cli.RequestError
+	if !errors.As(err, &reqErr) {
+		t.Fatalf("error type: got %T, want *cli.RequestError", err)
+	}
+	if reqErr.Method != http.MethodPost {
+		t.Errorf("method: got %q, want %q", reqErr.Method, http.MethodPost)
+	}
+	if reqErr.Path != "/import" {
+		t.Errorf("path: got %q, want %q", reqErr.Path, "/import")
+	}
+	if reqErr.Status != "503 Service Unavailable" {
+		t.Errorf("status: got %q, want %q", reqErr.Status, "503 Service Unavailable")
+	}
+	if reqErr.Message != busy {
+		t.Errorf("message: got %q, want %q", reqErr.Message, busy)
+	}
+	wantURLPrefix := mbServer.URL + "/ws/2/release?query="
+	if !strings.HasPrefix(reqErr.URL, wantURLPrefix) {
+		t.Errorf("url: got %q, want prefix %q", reqErr.URL, wantURLPrefix)
+	}
+	if !strings.Contains(reqErr.Body, busy) {
+		t.Errorf("body: got %q, want it to contain %q", reqErr.Body, busy)
+	}
+	if got, want := err.Error(), "POST /import: "+busy; got != want {
+		t.Errorf("error text: got %q, want %q", got, want)
 	}
 }

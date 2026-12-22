@@ -43,6 +43,7 @@ func main() {
 	}
 
 	var err error
+	importCommand := false
 	client := Dial()
 	switch os.Args[1] {
 	case "status":
@@ -56,6 +57,7 @@ func main() {
 	case "check":
 		err = runCheck(client, os.Args[2:])
 	case "import":
+		importCommand = true
 		err = runImport(client, os.Args[2:])
 	case "decide":
 		err = runDecide(client, os.Args[2:])
@@ -70,9 +72,34 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "kat: %v\n", err)
+		if importCommand {
+			fmt.Fprintln(os.Stderr, formatImportError(err))
+		} else {
+			fmt.Fprintf(os.Stderr, "kat: %v\n", err)
+		}
 		os.Exit(1)
 	}
+}
+
+func formatImportError(err error) string {
+	var reqErr *cli.RequestError
+	if !errors.As(err, &reqErr) {
+		return fmt.Sprintf("kat: %v", err)
+	}
+	lines := []string{ansi.Red("error:") + " " + reqErr.Method + " " + reqErr.Path}
+	body := reqErr.ErrorBody()
+	switch {
+	case reqErr.Status != "" && body != "":
+		lines = append(lines, fmt.Sprintf("status %s: %s", reqErr.Status, body))
+	case reqErr.Status != "":
+		lines = append(lines, "status "+reqErr.Status)
+	case body != "":
+		lines = append(lines, body)
+	}
+	if reqErr.URL != "" {
+		lines = append(lines, reqErr.URL)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func Dial() *cli.Client {

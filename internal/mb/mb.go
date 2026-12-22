@@ -29,12 +29,13 @@ const (
 )
 
 type Client struct {
-	base     string
-	hc       *http.Client
-	cacheDir string
-	noCache  bool
-	interval time.Duration
-	retries  int
+	base        string
+	hc          *http.Client
+	cacheDir    string
+	noCache     bool
+	interval    time.Duration
+	retries     int
+	retryNotify func(RetryNotice)
 
 	mu          sync.Mutex
 	lastRequest time.Time
@@ -300,6 +301,20 @@ func (c *Client) SetMaxRetries(n int) {
 	c.retries = n
 }
 
+// RetryNotice describes one scheduled retry after a failed request.
+type RetryNotice struct {
+	Retry      int
+	MaxRetries int
+	Wait       time.Duration
+	Err        error
+}
+
+// SetRetryNotify sets a callback that runs immediately before each retry wait.
+// A nil callback disables notifications.
+func (c *Client) SetRetryNotify(fn func(RetryNotice)) {
+	c.retryNotify = fn
+}
+
 func (c *Client) SearchReleases(ctx context.Context, query string) ([]SearchRelease, error) {
 	path := "/ws/2/release?query=" + url.QueryEscape(query) + "&fmt=json&limit=50"
 	var out struct {
@@ -342,17 +357,29 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	return nil
 }
 
-// statusError marks a response status; 5XX is transient and retried.
-type statusError struct {
-	status     int
-	statusText string
-	retryAfter time.Duration
-	requestURL string
-	snippet    string
+// HTTPError describes a non-200 response from MusicBrainz; 5XX is transient and retried.
+type HTTPError struct {
+	StatusCode int
+	StatusText string
+	RetryAfter time.Duration
+	RequestURL string
+	Body       string
 }
 
-func (e *statusError) Error() string {
-	return fmt.Sprintf("get %s: status %s: %s", e.requestURL, e.statusText, e.snippet)
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("get %s: status %s: %s", e.RequestURL, e.StatusText, e.Body)
+}
+
+// Message extracts the error string from a JSON response body, or returns
+// the raw body when it is not JSON with an error field.
+func (e *HTTPError) Message() string {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(e.Body), &payload); err == nil && payload.Error != "" {
+		return payload.Error
+	}
+	return e.Body
 }
 
 func retryAfter(header http.Header) time.Duration {
@@ -380,12 +407,20 @@ func (c *Client) fetch(ctx context.Context, requestURL string) ([]byte, error) {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		var status *statusError
-		transient := !errors.As(err, &status) || status.status >= 500
+		var status *HTTPError
+		transient := !errors.As(err, &status) || status.StatusCode >= 500
 		if !transient || attempt >= c.retries {
 			return nil, err
 		}
 		wait := c.backoff(attempt, status)
+		if c.retryNotify != nil {
+			c.retryNotify(RetryNotice{
+				Retry:      attempt + 1,
+				MaxRetries: c.retries,
+				Wait:       wait,
+				Err:        err,
+			})
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -419,24 +454,24 @@ func (c *Client) attempt(ctx context.Context, requestURL string) ([]byte, error)
 		if len(snippet) > 120 {
 			snippet = snippet[:120]
 		}
-		return nil, &statusError{
-			status:     resp.StatusCode,
-			statusText: resp.Status,
-			retryAfter: retryAfter(resp.Header),
-			requestURL: requestURL,
-			snippet:    snippet,
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			StatusText: resp.Status,
+			RetryAfter: retryAfter(resp.Header),
+			RequestURL: requestURL,
+			Body:       snippet,
 		}
 	}
 	return body, nil
 }
 
-func (c *Client) backoff(attempt int, status *statusError) time.Duration {
+func (c *Client) backoff(attempt int, status *HTTPError) time.Duration {
 	wait := c.interval << attempt
 	if wait > maxBackoff {
 		wait = maxBackoff
 	}
-	if status != nil && status.retryAfter > wait {
-		wait = status.retryAfter
+	if status != nil && status.RetryAfter > wait {
+		wait = status.RetryAfter
 	}
 	if wait > maxBackoff {
 		wait = maxBackoff
